@@ -7,6 +7,9 @@ dist-ssr/
 # The Win32 enumeration shim is compiled on first use from win32.cs.
 extensions/win/gs_win32.dll
 extensions/win/gs_win32.stamp
+*.exe
+sidekick-ui.json
+sidekick-ui.json.tmp
 
 # Runtime artifacts
 *.log

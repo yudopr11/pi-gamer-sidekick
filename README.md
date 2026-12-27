@@ -1,11 +1,27 @@
 # Gamer Sidekick
 
-A pi package that puts a frame of your game window into the conversation.
+A pi package — plus an optional standalone Windows Direct3D 11 overlay app — that puts a frame of your game window into the conversation.
 
-Ask a question, get the frame that was on screen when you asked. No overlay, no
-screenshot gallery, no second monitor.
+Ask a question, get the frame that was on screen when you asked. No screenshot gallery, no second monitor.
 
-## Install
+## Standalone Overlay App (Windows)
+
+A pure-Go (`CGO_ENABLED=0`) [MyGo](https://mygo.run/) desktop overlay backed by `pi --mode rpc`, styled in a monochrome hairline-border HUD layout.
+
+- **Always-on-top & Glass mode:** Toggle **`TOP`** to pin over your game and **`GLASS`** to make surfaces translucent (20%–95% opacity) while keeping text crisp.
+- **Pi resource picker (`CFG`):** Choose which **Extensions**, **Tools**, **Skills**, and **MCP Servers** from your existing `~/.pi/agent` setup are enabled for the overlay — saved locally in `sidekick-ui.json` without modifying global Pi settings.
+- **Sessions, Models & Thinking:** Resume previous conversations (`SESS`), switch models live, and pick the active thinking level from the dropdown (`THINK`).
+- **Inline game picker:** Click **`BIND`** (`/gs play`) to pick and attach a running game window right inside the overlay.
+
+Build and run from this repository folder (or launch via a Windows shortcut pointing here):
+
+```powershell
+$env:CGO_ENABLED="0"
+go build -ldflags="-H windowsgui -s -w" -o pi-sidekick.exe ./cmd/sidekick
+.\pi-sidekick.exe
+```
+
+## Install (Pi Package)
 
 ### From GitHub (recommended)
 
@@ -236,10 +252,21 @@ package cannot end up shipping a second copy of your agent.
 
 ## Development
 
-```
+### Pi extension (TypeScript)
+
+```bash
 npm install
 npm run check   # tsc --noEmit, extensions + tests + scratch
 npm test        # node:test
+```
+
+### Standalone overlay app (Go)
+
+```powershell
+go vet ./...
+go test -v ./...
+$env:CGO_ENABLED="0"
+go build -ldflags="-H windowsgui -s -w" -o pi-sidekick.exe ./cmd/sidekick
 ```
 
 `scratch/` holds three live probes that drive a real pi process against a real
