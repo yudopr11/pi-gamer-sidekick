@@ -19,7 +19,6 @@
 
 import { createHash } from "node:crypto";
 import {
-	CAPTURE_BUDGET_MS,
 	JPEG_QUALITY,
 	MAX_LONG_EDGE,
 	cropRectFor,
@@ -27,6 +26,7 @@ import {
 	type CropRect,
 } from "./geometry.ts";
 import { captureWindowJpeg, displayFor, grabRegion, probeOccluders, queryWindow, resolveDisplays, type Shot } from "./windowinfo.ts";
+import { gameIdentity } from "./identity.ts";
 import { recordFrame } from "./ledger.ts";
 import type { CaptureFailure, Frame, FrameRecord, SidekickState } from "./state.ts";
 
@@ -69,6 +69,11 @@ export async function captureFrame(
 	// a full enumeration — this runs on the capture path. (PRD §11 R-5)
 	const live = await (options.queryWindow ?? queryWindow)(binding.hwnd);
 	if (!live) {
+		setBindingStale(true);
+		return { ok: false, failure: { kind: "stale-binding" }, elapsedMs: Date.now() - started };
+	}
+	const liveOwner = live.owner.path || live.owner.name;
+	if (liveOwner && gameIdentity(liveOwner).slug !== binding.identity.slug) {
 		setBindingStale(true);
 		return { ok: false, failure: { kind: "stale-binding" }, elapsedMs: Date.now() - started };
 	}

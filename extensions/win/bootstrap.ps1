@@ -24,11 +24,30 @@ if ((Test-Path $dll) -and (Test-Path $stamp)) {
 }
 
 if ($needsBuild) {
-    $csharp = Get-Content -Raw -Encoding UTF8 $sourceFile
-    Remove-Item $dll -Force -ErrorAction SilentlyContinue
-    Add-Type -TypeDefinition $csharp -OutputAssembly $dll -OutputType Library `
-        -ReferencedAssemblies 'System.Windows.Forms.dll', 'System.Drawing.dll'
-    Set-Content -Path $stamp -Value ([datetime]::UtcNow.ToString('o')) -NoNewline
+    $mutex = New-Object System.Threading.Mutex($false, 'Local\pi_gamer_sidekick_win32_build')
+    $acquired = $false
+    try {
+        try {
+            $acquired = $mutex.WaitOne(15000)
+        } catch [System.Threading.AbandonedMutexException] {
+            $acquired = $true
+        }
+        # Re-check after acquiring the lock: another process may have finished compiling.
+        $stillNeedsBuild = $true
+        if ((Test-Path $dll) -and (Test-Path $stamp)) {
+            $stillNeedsBuild = (Get-Item $stamp).LastWriteTimeUtc -lt (Get-Item $sourceFile).LastWriteTimeUtc
+        }
+        if ($stillNeedsBuild) {
+            $csharp = Get-Content -Raw -Encoding UTF8 $sourceFile
+            Remove-Item $dll -Force -ErrorAction SilentlyContinue
+            Add-Type -TypeDefinition $csharp -OutputAssembly $dll -OutputType Library `
+                -ReferencedAssemblies 'System.Windows.Forms.dll', 'System.Drawing.dll'
+            Set-Content -Path $stamp -Value ([datetime]::UtcNow.ToString('o')) -NoNewline
+        }
+    } finally {
+        if ($acquired) { $mutex.ReleaseMutex() }
+        $mutex.Dispose()
+    }
 }
 
 if (-not ('GsWin32' -as [type])) { Add-Type -Path $dll }

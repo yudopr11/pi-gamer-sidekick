@@ -101,7 +101,8 @@ export function registerTools(
 				};
 			}
 
-			const historical = state.historyEnabled ? selectHistoryFrames(state.historyFrames) : [];
+			const bindingAtStart = state.binding;
+			const rawHistorical = state.historyEnabled ? selectHistoryFrames(state.historyFrames) : [];
 			const outcome = await capture(state);
 			if (!outcome.ok) {
 				const reason = describeFailure(outcome.failure);
@@ -112,6 +113,8 @@ export function registerTools(
 					details: { error: reason } satisfies GameFrameDetails,
 				};
 			}
+
+			const historical = state.binding === bindingAtStart ? rawHistorical : [];
 
 			state.framesAttached++;
 			const frame = outcome.frame;
@@ -216,7 +219,7 @@ export function registerTools(
 			if (gate.active) next.add(name);
 			else next.delete(name);
 		}
-		if (next.size !== before || gate.active) pi.setActiveTools([...next]);
+		if (next.size !== before) pi.setActiveTools([...next]);
 	});
 }
 

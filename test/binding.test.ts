@@ -72,4 +72,38 @@ describe("binding persistence", () => {
 		];
 		assert.equal(await restoreBinding(state, entries), null);
 	});
+
+	it("does not overwrite a binding set while restoreBinding is awaiting window enumeration", async () => {
+		const state: SidekickState = createState();
+		state.available = true;
+		let resolveWindows!: (value: never[]) => void;
+		const entries = [{ type: "custom", customType: BINDING_ENTRY, data: stored }];
+		const pending = restoreBinding(state, entries, {
+			listWindows: () => new Promise((resolve) => { resolveWindows = resolve; }),
+			resolveDisplays: async () => null,
+		});
+		await new Promise((resolve) => setImmediate(resolve));
+		const manualBinding = {
+			hwnd: 42,
+			identity: { exe: "other.exe", slug: "other-1", ownerPath: "C:/other.exe" },
+			title: "Other Game",
+			bounds: { x: 0, y: 0, width: 1280, height: 720 },
+			display: null,
+			boundAt: new Date().toISOString(),
+			displayOverride: null,
+		};
+		state.binding = manualBinding;
+		resolveWindows([{
+			id: 1,
+			title: stored.title,
+			bounds: { x: 0, y: 0, width: 1280, height: 720 },
+			owner: { name: stored.exe, processId: 10, path: "C:/sora_2nd.exe" },
+			pid: 10,
+			minimized: false,
+			maximized: false,
+		} as never]);
+
+		assert.equal(await pending, null);
+		assert.equal(state.binding, manualBinding);
+	});
 });

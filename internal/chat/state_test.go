@@ -127,3 +127,23 @@ func TestTruncateLabel(t *testing.T) {
 		t.Fatalf("unexpected truncated label: %q", got)
 	}
 }
+
+func TestIsSlashCommand(t *testing.T) {
+	cases := []struct {
+		in   string
+		want bool
+	}{
+		{"/gs play", true},
+		{"  /compact", true},
+		{"/xx", true},
+		{"/", true},
+		{"what is 1/2?", false},
+		{"hello", false},
+		{"", false},
+	}
+	for _, tc := range cases {
+		if got := IsSlashCommand(tc.in); got != tc.want {
+			t.Fatalf("IsSlashCommand(%q) = %v, want %v", tc.in, got, tc.want)
+		}
+	}
+}

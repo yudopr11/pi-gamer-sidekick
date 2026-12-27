@@ -85,9 +85,11 @@ public static class GsWin32
         string exe = null, path = null;
         try
         {
-            var p = System.Diagnostics.Process.GetProcessById((int)pid);
-            exe = p.ProcessName + ".exe";
-            path = p.MainModule.FileName;
+            using (var p = System.Diagnostics.Process.GetProcessById((int)pid))
+            {
+                exe = p.ProcessName + ".exe";
+                path = p.MainModule.FileName;
+            }
         }
         catch { /* protected process, or 32/64-bit mismatch: exe stays unknown */ }
 
@@ -275,7 +277,6 @@ public static class GsWin32
             }
         }
         catch { return null; }
-        finally { bmp.Dispose(); }
     }
 
     /// The bound window, rendered by itself, scaled and encoded.
@@ -290,22 +291,20 @@ public static class GsWin32
         int w = r.Right - r.Left, ht = r.Bottom - r.Top;
         if (w <= 0 || ht <= 0 || w > 16384 || ht > 16384) return null;
 
-        IntPtr hdcWindow = GetWindowDC(h);
-        if (hdcWindow == IntPtr.Zero) return null;
         try
         {
             using (var bmp = new Bitmap(w, ht, PixelFormat.Format32bppArgb))
-            using (var g = Graphics.FromImage(bmp))
             {
-                IntPtr hdc = g.GetHdc();
-                try { PrintWindow(h, hdc, PW_RENDERFULLCONTENT); }
-                finally { g.ReleaseHdc(hdc); }
-
+                using (var g = Graphics.FromImage(bmp))
+                {
+                    IntPtr hdc = g.GetHdc();
+                    try { PrintWindow(h, hdc, PW_RENDERFULLCONTENT); }
+                    finally { g.ReleaseHdc(hdc); }
+                }
                 return Encode(bmp, maxEdge, quality);
             }
         }
         catch { return null; }
-        finally { ReleaseDC(h, hdcWindow); }
     }
 
     /// Fallback path: copy a region of a display and encode that.
@@ -333,13 +332,14 @@ public static class GsWin32
 
         try
         {
-            using (var display = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format32bppArgb))
+            int rw = x2 - x1;
+            int rh = y2 - y1;
+            using (var region = new Bitmap(rw, rh, PixelFormat.Format32bppArgb))
             {
-                using (Graphics g = Graphics.FromImage(display))
-                    g.CopyFromScreen(bounds.X, bounds.Y, 0, 0, display.Size);
+                using (Graphics g = Graphics.FromImage(region))
+                    g.CopyFromScreen(bounds.X + x1, bounds.Y + y1, 0, 0, region.Size);
 
-                using (var region = display.Clone(new Rectangle(x1, y1, x2 - x1, y2 - y1), PixelFormat.Format32bppArgb))
-                    return Encode(region, maxEdge, quality);
+                return Encode(region, maxEdge, quality);
             }
         }
         catch { return null; }

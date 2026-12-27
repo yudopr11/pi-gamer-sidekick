@@ -12,7 +12,7 @@ const (
 	MinGlassAlpha     = float32(0.20)
 	MaxGlassAlpha     = float32(0.95)
 	DefaultGlassAlpha = float32(0.45)
-	MinWidth          = 360
+	MinWidth          = 420
 	MinHeight         = 420
 	DefaultWidth      = 440
 	DefaultHeight     = 640

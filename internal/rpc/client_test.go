@@ -173,6 +173,8 @@ func TestClientModelThinkingAndSessionCommands(t *testing.T) {
 				_, _ = io.WriteString(outW, `{"id":"`+id+`","type":"response","command":"set_thinking_level","success":true}`+"\n")
 			case "switch_session":
 				_, _ = io.WriteString(outW, `{"id":"`+id+`","type":"response","command":"switch_session","success":true,"data":{"cancelled":false}}`+"\n")
+			case "set_session_name":
+				_, _ = io.WriteString(outW, `{"id":"`+id+`","type":"response","command":"set_session_name","success":true}`+"\n")
 			case "get_messages":
 				_, _ = io.WriteString(outW, `{"id":"`+id+`","type":"response","command":"get_messages","success":true,"data":{"messages":[{"role":"user","content":"how do I beat Malenia?"},{"role":"assistant","content":[{"type":"text","text":"Dodge into Waterfowl Dance."}]}]}}`+"\n")
 			}
@@ -209,6 +211,10 @@ func TestClientModelThinkingAndSessionCommands(t *testing.T) {
 	cancelled, err := client.SwitchSession(ctx, `C:\sessions\s2.jsonl`)
 	if err != nil || cancelled {
 		t.Fatalf("SwitchSession unexpected: cancelled=%v err=%v", cancelled, err)
+	}
+
+	if err := client.SetSessionName(ctx, "Malenia Boss Fight"); err != nil {
+		t.Fatalf("SetSessionName failed: %v", err)
 	}
 
 	msgs, err := client.GetMessages(ctx)

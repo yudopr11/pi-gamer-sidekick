@@ -20,13 +20,14 @@
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { registerAttachment, statusText } from "./attach.ts";
-import { appendBinding, restoreBinding } from "./binding.ts";
+import { restoreBinding } from "./binding.ts";
 import { rehydrateLedger } from "./ledger.ts";
 import { stopHistory } from "./history.ts";
 import { registerCommands } from "./commands.ts";
 import { withGamingSection } from "./prompt.ts";
 import { createState, type SidekickState } from "./state.ts";
 import { colorEnabled, setPaint } from "./style.ts";
+import { registerTools } from "./tools.ts";
 import { probeCaptureSupport } from "./windowinfo.ts";
 
 export default function gamerSidekick(pi: ExtensionAPI): void {
@@ -91,21 +92,6 @@ export default function gamerSidekick(pi: ExtensionAPI): void {
 		await state.ready;
 		ctx.ui.setStatus("gamer-sidekick", statusText(state));
 	});
-}
-
-/**
- * Register tools. Kept separate from the entry function so the import graph
- * (and therefore any failure in it) is obvious at a glance.
- */
-function registerTools(pi: ExtensionAPI, state: SidekickState): void {
-	// Deferred import: tools.ts is the largest module and only matters once a
-	// window is bound, so a failure in it must not stop the command surface.
-	void import("./tools.ts")
-		.then((m) => m.registerTools(pi, state))
-		.catch(() => {
-			state.available = false;
-			state.disabledReason = "tool registration failed";
-		});
 }
 
 async function probe(state: SidekickState): Promise<void> {

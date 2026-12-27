@@ -77,5 +77,7 @@ export function rehydrateLedger(state: SidekickState, entries: unknown): number 
 
 	state.frameLog = found.slice(-LEDGER_LIMIT);
 	state.framesCaptured = found.length;
+	const maxId = found.reduce((max, r) => Math.max(max, r.id), 0);
+	if (maxId >= state.nextFrameId) state.nextFrameId = maxId + 1;
 	return found.length;
 }

@@ -20,6 +20,7 @@ import (
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/markdown"
 	"github.com/yudopr11/pi-gamer-sidekick/assets"
 	"github.com/yudopr11/pi-gamer-sidekick/internal/chat"
 	"github.com/yudopr11/pi-gamer-sidekick/internal/config"
@@ -100,6 +101,7 @@ type sidekickApp struct {
 
 	cfg         config.Config
 	catalog     discovery.Catalog
+	sessionsMu  sync.RWMutex
 	sessions    []discovery.SessionSummary
 	store       *chat.Store
 	cachedSnap  chat.Snapshot
@@ -109,12 +111,18 @@ type sidekickApp struct {
 	cfgScroll   ui.ScrollState
 	panelScroll ui.ScrollState
 
-	draft             string
-	activePanel       string // "", "cfg", "sessions", "models"
-	cfgTab            string // "ext", "tools", "skills", "mcp", "ui"
-	thinkDropdownOpen bool
-	cfgDirty          bool
-	glassSlider       float64
+	draft               string
+	activePanel         string // "", "cfg", "sessions", "models"
+	cfgTab              string // "ext", "tools", "skills", "mcp", "ui"
+	thinkDropdownOpen   bool
+	renamingSessionPath string
+	renameDraft         string
+	cfgDirty            bool
+	glassSlider         float64
+	mdOpts              markdown.Options
+	mdThemeValid        bool
+	mdTransparent       bool
+	mdGlassAlpha        float32
 
 	rpcLifecycleMu sync.Mutex
 	rpcMu          sync.Mutex
@@ -242,10 +250,19 @@ func (a *sidekickApp) syncPiMeta(c *rpc.Client, gen uint64) {
 }
 
 func (a *sidekickApp) refreshSessions() {
-	a.sessions = discovery.DiscoverSessions(a.agentDir, a.repoRoot)
+	list := discovery.DiscoverSessions(a.agentDir, a.repoRoot)
+	a.sessionsMu.Lock()
+	a.sessions = list
+	a.sessionsMu.Unlock()
 	if a.invalidate != nil {
 		a.invalidate()
 	}
+}
+
+func (a *sidekickApp) getSessions() []discovery.SessionSummary {
+	a.sessionsMu.RLock()
+	defer a.sessionsMu.RUnlock()
+	return a.sessions
 }
 
 func (a *sidekickApp) selectSession(sess discovery.SessionSummary) {
@@ -275,6 +292,39 @@ func (a *sidekickApp) selectSession(sess discovery.SessionSummary) {
 		}
 		a.syncPiMeta(c, 0)
 	}()
+}
+
+func (a *sidekickApp) renameSession(sess discovery.SessionSummary, newName string, activeSessionFile string) {
+	name := strings.TrimSpace(newName)
+	if name == "" {
+		return
+	}
+	a.renamingSessionPath = ""
+	a.renameDraft = ""
+
+	isActive := activeSessionFile != "" && strings.EqualFold(filepath.Clean(sess.FilePath), filepath.Clean(activeSessionFile))
+	if isActive {
+		c := a.currentClient()
+		if c != nil {
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				if err := c.SetSessionName(ctx, name); err != nil {
+					a.store.AddSystemMessage("rename session error: " + err.Error())
+					return
+				}
+				a.syncPiMeta(c, 0)
+				a.refreshSessions()
+			}()
+			return
+		}
+	}
+
+	if err := discovery.RenameSessionFile(sess.FilePath, name); err != nil {
+		a.store.AddSystemMessage("rename session error: " + err.Error())
+		return
+	}
+	a.refreshSessions()
 }
 
 func (a *sidekickApp) selectModel(m rpc.ModelInfo) {
@@ -348,6 +398,10 @@ func (a *sidekickApp) sendPrompt(text string) {
 	if msg == "" {
 		return
 	}
+	if chat.IsSlashCommand(msg) {
+		a.store.AddSystemMessage("slash commands are disabled in chat — use the toolbar buttons")
+		return
+	}
 	c := a.currentClient()
 	if c == nil {
 		a.store.AddSystemMessage("pi is not connected")
@@ -356,7 +410,7 @@ func (a *sidekickApp) sendPrompt(text string) {
 	a.thinkDropdownOpen = false
 	a.store.AddUserMessage(msg)
 	behavior := ""
-	if a.cachedSnap.Streaming && !strings.HasPrefix(msg, "/") {
+	if a.cachedSnap.Streaming {
 		behavior = "steer"
 	}
 	go func() {
@@ -364,6 +418,23 @@ func (a *sidekickApp) sendPrompt(text string) {
 		defer cancel()
 		if _, err := c.Prompt(ctx, msg, behavior); err != nil {
 			a.store.AddSystemMessage("prompt error: " + err.Error())
+		}
+	}()
+}
+
+// sendInternalCommand invokes a Pi slash command triggered by a UI button (e.g. BIND -> /gs play).
+func (a *sidekickApp) sendInternalCommand(cmd string) {
+	c := a.currentClient()
+	if c == nil {
+		a.store.AddSystemMessage("pi is not connected")
+		return
+	}
+	a.thinkDropdownOpen = false
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if _, err := c.Prompt(ctx, cmd, ""); err != nil {
+			a.store.AddSystemMessage("command error: " + err.Error())
 		}
 	}()
 }
@@ -620,6 +691,7 @@ func (a *sidekickApp) view(c *ui.Context) {
 	}
 	snap := a.cachedSnap
 	p := chat.PaletteFor(a.cfg.Transparent, a.cfg.GlassAlpha)
+	a.syncMarkdownTheme(p)
 
 	// Auto-scroll chat only on message changes and only when already near bottom.
 	if snap.MessageRev != a.lastMsgRev {
@@ -641,17 +713,52 @@ func (a *sidekickApp) view(c *ui.Context) {
 		case "models":
 			a.viewModelsPanel(c, p, snap)
 		default:
+			if a.thinkDropdownOpen {
+				a.viewThinkingDropdown(c, p, snap)
+			}
 			a.viewChatBody(c, p, snap)
 			if snap.PendingUI != nil {
 				a.viewPendingPicker(c, p, snap.PendingUI)
 			}
-			if a.thinkDropdownOpen {
-				a.viewThinkingDropdown(c, p, snap)
-			}
-			a.viewModelBar(c, p, snap)
 			a.viewComposer(c, p, snap)
 		}
 	})
+}
+
+func (a *sidekickApp) syncMarkdownTheme(p chat.Palette) {
+	if a.mdThemeValid && a.mdTransparent == a.cfg.Transparent && a.mdGlassAlpha == a.cfg.GlassAlpha {
+		return
+	}
+	a.mdThemeValid = true
+	a.mdTransparent = a.cfg.Transparent
+	a.mdGlassAlpha = a.cfg.GlassAlpha
+	a.mdOpts.Theme = &markdown.Theme{
+		FontSize:            12,
+		CodeFont:            "Cascadia Mono",
+		LineHeight:          1.45,
+		CodeLineHeight:      1.35,
+		Text:                p.Fg,
+		Strong:              p.Fg,
+		Muted:               p.Muted,
+		Link:                p.Blue,
+		Code:                p.Fg,
+		CodeBackground:      p.Surface,
+		CodeSize:            0.88,
+		BlockSpacing:        0.55,
+		ItemSpacing:         0.20,
+		QuoteBar:            p.Blue,
+		QuoteText:           p.Soft,
+		QuoteBarWidth:       2,
+		Rule:                p.Border,
+		CodeBlockBackground: p.Bg,
+		CodeBlockBorder:     p.Border,
+		CodeBlockRadius:     0,
+		CodeBlockPadding:    0.65,
+		TableBorder:         p.Border,
+		TableHeader:         p.Surface,
+		TableStripe:         p.Bg,
+		Checkbox:            p.Green,
+	}
 }
 
 func (a *sidekickApp) viewHeader(c *ui.Context, p chat.Palette, snap chat.Snapshot) {
@@ -691,8 +798,8 @@ func (a *sidekickApp) viewHeader(c *ui.Context, p chat.Palette, snap chat.Snapsh
 			}
 		}
 
-		ui.Row(c).AlignItems(ui.Center).Gap(4).Padding(0, 0, 0, 6).
-			BorderWidth(0, 0, 0, 1).BorderColor(p.Border).Children(func() {
+		ui.Box(c).Width(1).Height(16).Background(p.Border)
+		ui.Row(c).AlignItems(ui.Center).Gap(4).Children(func() {
 			if winCtrlBtn(c, p, "–", 24, false) && a.win != nil {
 				a.win.Minimize()
 			}
@@ -723,24 +830,54 @@ func (a *sidekickApp) viewStatusStrip(c *ui.Context, p chat.Palette, snap chat.S
 		if strings.HasPrefix(status, "●") {
 			rail = p.Green
 		}
+		status = strings.Replace(status, "Sidekick ", "", 1)
+		if before, _, ok := strings.Cut(status, " · "); ok {
+			status = before
+		}
 	default:
-		status = "○ Ready · click BIND to attach game"
+		status = "○ Ready"
 	}
+
+	modelLabel := snap.Model.DisplayLabel()
+	if modelLabel == "" {
+		modelLabel = "model"
+	}
+	thinkArrow := "v"
+	if a.thinkDropdownOpen {
+		thinkArrow = "^"
+	}
+	thinkLabel := shortThinkingLabel(snap.ThinkingLevel) + " " + thinkArrow
 
 	ui.Column(c).FillWidth().Background(p.Card).BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
 		ui.Box(c).FillWidth().Height(2).Background(rail)
-		ui.Row(c).FillWidth().Padding(5, 10).AlignItems(ui.Center).Gap(6).Children(func() {
+		ui.Row(c).FillWidth().Padding(5, 8).AlignItems(ui.Center).Gap(5).Children(func() {
 			ui.Row(c).Grow(1).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, chat.TruncateLabel(status, 34)).FontSize(9).Font("Cascadia Mono").TextColor(p.Soft)
+				ui.Text(c, chat.TruncateLabel(status, 14)).FontSize(9).Font("Cascadia Mono").TextColor(p.Soft)
 			})
-			ui.Row(c).Gap(3).Children(func() {
+			ui.Row(c).AlignItems(ui.Center).Gap(3).Children(func() {
+				if flatBtnAccent(c, p, chat.TruncateLabel(modelLabel, 13)+" v", p.Fg, a.activePanel == "models") {
+					a.thinkDropdownOpen = false
+					if a.activePanel == "models" {
+						a.activePanel = ""
+					} else {
+						a.activePanel = "models"
+					}
+				}
+				if flatBtnAccent(c, p, thinkLabel, p.Blue, a.thinkDropdownOpen || (snap.ThinkingLevel != "" && snap.ThinkingLevel != "off")) {
+					a.activePanel = ""
+					a.thinkDropdownOpen = !a.thinkDropdownOpen
+				}
+			})
+			ui.Box(c).Width(1).Height(16).Background(p.Border)
+			ui.Row(c).AlignItems(ui.Center).Gap(3).Children(func() {
 				if flatBtn(c, p, "BIND") {
 					a.activePanel = ""
 					a.thinkDropdownOpen = false
-					a.sendPrompt("/gs play")
+					a.sendInternalCommand("/gs play")
 				}
 				if flatBtnAccent(c, p, "SESS", p.Fg, a.activePanel == "sessions") {
 					a.thinkDropdownOpen = false
+					a.renamingSessionPath = ""
 					if a.activePanel == "sessions" {
 						a.activePanel = ""
 					} else {
@@ -780,7 +917,7 @@ func (a *sidekickApp) viewEmptyState(c *ui.Context, p chat.Palette) {
 		})
 		ui.Column(c).FillWidth().Gap(5).Children(func() {
 			if starterActionRow(c, p, "BIND GAME WINDOW", "Pick a window for on-demand screenshots (/gs play)", p.Green) {
-				a.sendPrompt("/gs play")
+				a.sendInternalCommand("/gs play")
 			}
 			if starterActionRow(c, p, "RESUME SESSION", "Continue a previous Pi conversation", p.Blue) {
 				a.refreshSessions()
@@ -815,7 +952,11 @@ func (a *sidekickApp) viewMessage(c *ui.Context, p chat.Palette, m chat.Message)
 		ui.Column(c).FillWidth().Padding(9, 11).Gap(4).Background(p.Card).
 			BorderWidth(1, 1, 1, 2).BorderColor(accent).Children(func() {
 			ui.Text(c, label).FontSize(9).Font("Cascadia Mono").Bold().TextColor(labelCol)
-			ui.Text(c, m.Text).FontSize(12).TextColor(p.Fg)
+			if m.Streaming {
+				markdown.Stream(c, m.Text, &a.mdOpts).FillWidth()
+			} else {
+				markdown.View(c, m.Text, &a.mdOpts).FillWidth()
+			}
 		})
 	case chat.RoleTool:
 		ui.Row(c).FillWidth().Padding(3, 8).Background(p.Card).Border(1, p.Border).Children(func() {
@@ -874,8 +1015,9 @@ func (a *sidekickApp) viewPendingPicker(c *ui.Context, p chat.Palette, req *rpc.
 }
 
 func (a *sidekickApp) viewThinkingDropdown(c *ui.Context, p chat.Palette, snap chat.Snapshot) {
-	ui.Row(c).FillWidth().Justify(ui.End).Padding(0, 10, 4, 10).Children(func() {
+	ui.Row(c).FillWidth().Justify(ui.End).Padding(4, 10, 0, 10).Children(func() {
 		ui.Column(c).Width(156).Background(p.Surface).Border(1, p.Border).Padding(4, 4).Gap(2).Children(func() {
+			ui.Text(c, "THINKING LEVEL").FontSize(8).Font("Cascadia Mono").Bold().TextColor(p.Muted)
 			if len(snap.ThinkingLevels) == 0 {
 				ui.Text(c, "not supported").FontSize(9).Font("Cascadia Mono").TextColor(p.Muted)
 				return
@@ -911,44 +1053,57 @@ func (a *sidekickApp) viewThinkingDropdown(c *ui.Context, p chat.Palette, snap c
 	})
 }
 
-func (a *sidekickApp) viewModelBar(c *ui.Context, p chat.Palette, snap chat.Snapshot) {
-	modelLabel := snap.Model.DisplayLabel()
-	if modelLabel == "" {
-		modelLabel = "select model"
-	}
-	arrow := "v"
-	if a.thinkDropdownOpen {
-		arrow = "^"
-	}
-	thinkLabel := "THINK · " + shortThinkingLabel(snap.ThinkingLevel) + " " + arrow
-
-	ui.Row(c).FillWidth().Padding(5, 10).AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(6).Background(p.Card).
-		BorderWidth(1, 0, 0, 0).BorderColor(p.Border).Children(func() {
-		if flatBtnAccent(c, p, chat.TruncateLabel(modelLabel, 24)+" v", p.Fg, a.activePanel == "models") {
-			a.thinkDropdownOpen = false
-			a.activePanel = "models"
-		}
-		if flatBtnAccent(c, p, thinkLabel, p.Blue, a.thinkDropdownOpen || (snap.ThinkingLevel != "" && snap.ThinkingLevel != "off")) {
-			a.thinkDropdownOpen = !a.thinkDropdownOpen
-		}
-	})
-}
-
 func (a *sidekickApp) viewSessionsPanel(c *ui.Context, p chat.Palette, snap chat.Snapshot) {
+	sessions := a.getSessions()
 	ui.Column(c).Grow(1).FillWidth().Children(func() {
 		ui.Scroll(c).Grow(1).FillWidth().TrackScroll(&a.panelScroll).Children(func() {
 			ui.Column(c).FillWidth().Padding(10, 12).Gap(8).Children(func() {
-				ui.Text(c, fmt.Sprintf("PREVIOUS SESSIONS (%d)", len(a.sessions))).FontSize(10).Font("Cascadia Mono").Bold().TextColor(p.Soft)
-				if len(a.sessions) == 0 {
+				ui.Text(c, fmt.Sprintf("PREVIOUS SESSIONS (%d)", len(sessions))).FontSize(10).Font("Cascadia Mono").Bold().TextColor(p.Soft)
+				if len(sessions) == 0 {
 					ui.Text(c, "No previous sessions found for this folder.").FontSize(10).Font("Cascadia Mono").TextColor(p.Muted)
 				}
-				for _, s := range a.sessions {
+				for _, s := range sessions {
 					sess := s
 					active := strings.EqualFold(filepath.Clean(sess.FilePath), filepath.Clean(snap.SessionFile)) && snap.SessionFile != ""
 					sub := sess.UpdatedAt.Local().Format("Jan 02 15:04")
-					if toggleRow(c, p, sess.Title, sub, active) {
-						a.selectSession(sess)
-					}
+					isRenaming := a.renamingSessionPath == sess.FilePath
+
+					ui.Column(c).FillWidth().Gap(4).Children(func() {
+						ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(4).Children(func() {
+							ui.Column(c).Grow(1).Children(func() {
+								if toggleRow(c, p, sess.Title, sub, active) {
+									a.renamingSessionPath = ""
+									a.selectSession(sess)
+								}
+							})
+							if flatBtnAccent(c, p, "REN", p.Amber, isRenaming) {
+								if isRenaming {
+									a.renamingSessionPath = ""
+								} else {
+									a.renamingSessionPath = sess.FilePath
+									a.renameDraft = sess.Title
+								}
+							}
+						})
+						if isRenaming {
+							ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(4).Padding(4, 6).Background(p.Card).Border(1, p.Amber).Children(func() {
+								in := ui.TextInput(c, &a.renameDraft).
+									Placeholder("Session name…").
+									Grow(1).
+									Radius(0).
+									Background(p.Bg).
+									Border(1, p.Border).
+									Font("Cascadia Mono").
+									TextColor(p.Fg)
+								if in.Submitted() || flatBtnAccent(c, p, "SAVE", p.Green, strings.TrimSpace(a.renameDraft) != "") {
+									a.renameSession(sess, a.renameDraft, snap.SessionFile)
+								}
+								if flatBtn(c, p, "×") {
+									a.renamingSessionPath = ""
+								}
+							})
+						}
+					})
 				}
 			})
 		})
@@ -959,6 +1114,7 @@ func (a *sidekickApp) viewSessionsPanel(c *ui.Context, p chat.Palette, snap chat
 				a.refreshSessions()
 			}
 			if flatBtn(c, p, "BACK") {
+				a.renamingSessionPath = ""
 				a.activePanel = ""
 			}
 		})

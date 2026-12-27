@@ -84,8 +84,12 @@ async function runScript(name: string, args: string[] = [], timeoutMs = 15000): 
 function parseRows<T>(json: string): T[] {
 	const trimmed = json.trim();
 	if (!trimmed || trimmed === "null") return [];
-	const parsed = JSON.parse(trimmed) as T | T[];
-	return Array.isArray(parsed) ? parsed : [parsed];
+	try {
+		const parsed = JSON.parse(trimmed) as T | T[];
+		return Array.isArray(parsed) ? parsed : [parsed];
+	} catch {
+		return [];
+	}
 }
 
 /** Every visible top-level window, minimized ones included so the user can see them. */
@@ -284,7 +288,7 @@ export async function probeCaptureSupport(): Promise<{ ok: boolean; detail: stri
  * Terminals, browsers and the shell are excluded so `/gs play` shows games.
  */
 const EXCLUDED_OWNER =
-	/^(windowsterminal|wt|cmd|powershell|pwsh|conhost|explorer|code|chrome|msedge|firefox|brave|opera|vivaldi|thunderbird|outlook|onedrive|cursor|windsurf|codex)\.exe$/i;
+	/^(windowsterminal|wt|cmd|powershell|pwsh|conhost|explorer|code|chrome|msedge|firefox|brave|opera|vivaldi|thunderbird|outlook|onedrive|cursor|windsurf|codex|pi-sidekick)\.exe$/i;
 
 export function isPickableWindow(w: WindowInfo): boolean {
 	if (w.minimized) return false;

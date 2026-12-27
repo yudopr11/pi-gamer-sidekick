@@ -78,3 +78,8 @@ func TruncateLabel(s string, maxRunes int) string {
 	}
 	return strings.TrimSpace(string(runes[:maxRunes-3])) + "..."
 }
+
+// IsSlashCommand reports whether text starts with a slash command ("/...") after trimming whitespace.
+func IsSlashCommand(text string) bool {
+	return strings.HasPrefix(strings.TrimSpace(text), "/")
+}

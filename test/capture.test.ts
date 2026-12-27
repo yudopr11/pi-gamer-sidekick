@@ -37,4 +37,23 @@ describe("captureFrame binding races", () => {
 		assert.equal(result.ok ? null : result.failure.kind, "stale-binding");
 		assert.equal(state.bindingStale, false);
 	});
+
+	it("rejects a recycled HWND that now belongs to a different process", async () => {
+		const state = stateWith(binding);
+		state.bindingStale = false;
+		const result = await captureFrame(state, {
+			queryWindow: async () => ({
+				id: binding.hwnd,
+				title: "Passwords - Chrome",
+				bounds: { x: 0, y: 0, width: 1280, height: 720 },
+				owner: { name: "chrome.exe", processId: 999, path: "C:/Program Files/Google/Chrome/chrome.exe" },
+				pid: 999,
+				minimized: false,
+				maximized: false,
+			}),
+		});
+		assert.equal(result.ok, false);
+		assert.equal(result.ok ? null : result.failure.kind, "stale-binding");
+		assert.equal(state.bindingStale, true);
+	});
 });

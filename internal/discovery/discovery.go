@@ -2,7 +2,11 @@ package discovery
 
 import (
 	"bufio"
+	"bytes"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -696,27 +700,30 @@ func readSessionSummary(path string, modTime time.Time, wantCWD string) (Session
 		firstUser string
 	)
 
-	// Scan up to 120 lines (enough for header, session_info, and first user prompt).
-	for range 120 {
+	// Scan header + first user prompt early, and check all lines for appended session_info renames.
+	for lineNum := 0; ; lineNum++ {
 		raw, readErr := rd.ReadBytes('\n')
 		if len(raw) > 0 {
-			var rec sessionLine
-			if json.Unmarshal(raw, &rec) == nil {
-				switch rec.Type {
-				case "session":
-					gotHeader = true
-					sum.ID = rec.ID
-					sum.CWD = rec.CWD
-					if wantCWD != "" && normalizeCWD(rec.CWD) != wantCWD {
-						return SessionSummary{}, false
-					}
-				case "session_info":
-					if strings.TrimSpace(rec.Name) != "" {
-						named = strings.TrimSpace(rec.Name)
-					}
-				case "message":
-					if firstUser == "" && rec.Message != nil && rec.Message.Role == "user" {
-						firstUser = extractSnippet(rec.Message.Content)
+			shouldParse := lineNum < 60 || bytes.Contains(raw, []byte(`"session_info"`))
+			if shouldParse {
+				var rec sessionLine
+				if json.Unmarshal(raw, &rec) == nil {
+					switch rec.Type {
+					case "session":
+						gotHeader = true
+						sum.ID = rec.ID
+						sum.CWD = rec.CWD
+						if wantCWD != "" && normalizeCWD(rec.CWD) != wantCWD {
+							return SessionSummary{}, false
+						}
+					case "session_info":
+						if strings.TrimSpace(rec.Name) != "" {
+							named = strings.TrimSpace(rec.Name)
+						}
+					case "message":
+						if firstUser == "" && rec.Message != nil && rec.Message.Role == "user" {
+							firstUser = extractSnippet(rec.Message.Content)
+						}
 					}
 				}
 			}
@@ -767,4 +774,73 @@ func extractSnippet(raw json.RawMessage) string {
 		return string(runes[:53]) + "..."
 	}
 	return text
+}
+
+// RenameSessionFile appends a Pi session_info entry chained to the session's current leaf.
+func RenameSessionFile(sessionPath, name string) error {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return errors.New("session name cannot be empty")
+	}
+	if _, err := os.Stat(sessionPath); err != nil {
+		return err
+	}
+	parentID := findLastEntryID(sessionPath)
+	var idBytes [4]byte
+	_, _ = rand.Read(idBytes[:])
+	entry := struct {
+		Type      string  `json:"type"`
+		ID        string  `json:"id"`
+		ParentID  *string `json:"parentId"`
+		Timestamp string  `json:"timestamp"`
+		Name      string  `json:"name"`
+	}{
+		Type:      "session_info",
+		ID:        hex.EncodeToString(idBytes[:]),
+		ParentID:  parentID,
+		Timestamp: time.Now().UTC().Format(time.RFC3339Nano),
+		Name:      name,
+	}
+	raw, err := json.Marshal(entry)
+	if err != nil {
+		return err
+	}
+	raw = append(raw, '\n')
+	f, err := os.OpenFile(sessionPath, os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+	_, err = f.Write(raw)
+	return err
+}
+
+func findLastEntryID(sessionPath string) *string {
+	f, err := os.Open(sessionPath)
+	if err != nil {
+		return nil
+	}
+	defer func() { _ = f.Close() }()
+
+	rd := bufio.NewReaderSize(f, 32*1024)
+	var lastID string
+	for {
+		raw, readErr := rd.ReadBytes('\n')
+		if len(raw) > 0 {
+			var header struct {
+				Type string `json:"type"`
+				ID   string `json:"id"`
+			}
+			if json.Unmarshal(raw, &header) == nil && header.Type != "session" && header.ID != "" {
+				lastID = header.ID
+			}
+		}
+		if readErr != nil {
+			break
+		}
+	}
+	if lastID == "" {
+		return nil
+	}
+	return &lastID
 }

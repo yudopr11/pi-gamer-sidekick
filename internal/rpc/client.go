@@ -460,6 +460,15 @@ func (c *Client) SetThinkingLevel(ctx context.Context, level string) error {
 	return err
 }
 
+// SetSessionName sets the display name of the active Pi session.
+func (c *Client) SetSessionName(ctx context.Context, name string) error {
+	_, err := c.call(ctx, map[string]any{
+		"type": "set_session_name",
+		"name": strings.TrimSpace(name),
+	})
+	return err
+}
+
 // SwitchSession loads a previous Pi session JSONL file into the active RPC process.
 func (c *Client) SwitchSession(ctx context.Context, sessionPath string) (bool, error) {
 	resp, err := c.call(ctx, map[string]any{

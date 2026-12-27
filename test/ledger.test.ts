@@ -46,6 +46,7 @@ test("rehydrate finds frames a resumed conversation already holds", () => {
 	assert.equal(state.framesCaptured, 3, "the status line must not report 0 for a conversation with frames in it");
 	assert.equal(state.frameLog[0]?.id, 1);
 	assert.equal(state.frameLog[2]?.id, 3);
+	assert.equal(state.nextFrameId, 4, "nextFrameId must advance past the highest restored frame id");
 });
 
 test("rehydrate preserves the record fields /gs frames prints", () => {

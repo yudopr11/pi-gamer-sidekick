@@ -19,7 +19,7 @@
  * `restoreBinding` re-reads it on every turn until one sticks.
  */
 
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { gameIdentity, type GameIdentity } from "./identity.ts";
 import type { SidekickState } from "./state.ts";
 import { displayFor, isPickableWindow, listWindows, resolveDisplays } from "./windowinfo.ts";
@@ -56,6 +56,7 @@ interface EntryWriter {
  * fall back rather than silently lose the binding.
  */
 export function appendBinding(ctx: ExtensionContext, data: StoredBinding): boolean {
+	// SAFETY: pi's runtime SessionManager exposes appendCustomEntry; guarded by typeof check below.
 	const manager = ctx.sessionManager as unknown as Partial<EntryWriter>;
 	if (typeof manager.appendCustomEntry !== "function") return false;
 	manager.appendCustomEntry(BINDING_ENTRY, data);
@@ -74,8 +75,17 @@ export function appendBinding(ctx: ExtensionContext, data: StoredBinding): boole
  * it stops finding anything once a binding is in place, so the per-turn check
  * costs nothing once the player has bound a game.
  */
-export async function restoreBinding(state: SidekickState, entries: unknown): Promise<GameIdentity | null> {
-	if (!Array.isArray(entries)) return null;
+export interface RestoreBindingDeps {
+	listWindows?: typeof listWindows;
+	resolveDisplays?: typeof resolveDisplays;
+}
+
+export async function restoreBinding(
+	state: SidekickState,
+	entries: unknown,
+	deps: RestoreBindingDeps = {},
+): Promise<GameIdentity | null> {
+	if (!Array.isArray(entries) || state.binding) return null;
 
 	let stored: StoredBinding | null = null;
 	for (let i = entries.length - 1; i >= 0; i--) {
@@ -89,13 +99,14 @@ export async function restoreBinding(state: SidekickState, entries: unknown): Pr
 	}
 	if (!stored || !state.available) return null;
 
-	const live = (await listWindows())
+	const live = (await (deps.listWindows ?? listWindows)())
 		.filter(isPickableWindow)
 		.find((w) => gameIdentity(w.owner?.path || w.owner?.name || w.title).slug === stored?.slug);
-	if (!live) return null;
+	if (!live || state.binding) return null;
 
 	const identity = gameIdentity(live.owner?.path || live.owner?.name || live.title);
-	const resolved = await resolveDisplays();
+	const resolved = await (deps.resolveDisplays ?? resolveDisplays)();
+	if (state.binding) return null;
 	const display = resolved ? displayFor(resolved.displays, live.bounds) : null;
 
 	state.binding = {

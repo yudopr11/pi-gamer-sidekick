@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -233,7 +234,7 @@ func TestDiscoverSessionsFiltersByCWDAndSortsNewestFirst(t *testing.T) {
 	older := filepath.Join(sessDir, "2026-12-26T10-00-00Z_aaa.jsonl")
 	if err := os.WriteFile(older, []byte(
 		`{"type":"session","version":3,"id":"aaa","timestamp":"2026-12-26T10:00:00Z","cwd":"D:\\Project\\pi-gamer-sidekick"}`+"\n"+
-			`{"type":"message","message":{"role":"user","content":"What build is best for Malenia?"}}`+"\n",
+			`{"type":"message","id":"msg-leaf-1","parentId":null,"message":{"role":"user","content":"What build is best for Malenia?"}}`+"\n",
 	), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -267,5 +268,29 @@ func TestDiscoverSessionsFiltersByCWDAndSortsNewestFirst(t *testing.T) {
 	}
 	if got[1].ID != "aaa" || got[1].Title != "What build is best for Malenia?" {
 		t.Fatalf("unexpected older session: %+v", got[1])
+	}
+
+	if err := RenameSessionFile(older, "Malenia Build"); err != nil {
+		t.Fatalf("RenameSessionFile failed: %v", err)
+	}
+	rawRenamed, err := os.ReadFile(older)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(rawRenamed), `"parentId":"msg-leaf-1"`) {
+		t.Fatalf("expected session_info to chain parentId to previous leaf msg-leaf-1, got:\n%s", string(rawRenamed))
+	}
+	after := DiscoverSessions(agentDir, cwd)
+	found := false
+	for _, s := range after {
+		if s.ID == "aaa" {
+			found = true
+			if s.Title != "Malenia Build" {
+				t.Fatalf("expected renamed title %q, got %q", "Malenia Build", s.Title)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("renamed session not found after DiscoverSessions")
 	}
 }
