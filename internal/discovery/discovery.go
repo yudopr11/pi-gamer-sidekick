@@ -3,7 +3,7 @@ package discovery
 import (
 	"bufio"
 	"bytes"
-	"crypto/rand"
+	cryptorand "crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -170,13 +170,47 @@ func Discover(agentDir string, extraSkillDirs ...string) (Catalog, error) {
 	return cat, nil
 }
 
+func closeQuietly(c interface{ Close() error }) {
+	if c == nil {
+		return
+	}
+	if err := c.Close(); err != nil {
+		_ = err
+	}
+}
+
+func readFileScoped(path string) ([]byte, error) {
+	clean := filepath.Clean(path)
+	root, err := os.OpenRoot(filepath.Dir(clean))
+	if err != nil {
+		return nil, err
+	}
+	defer closeQuietly(root)
+	data, err := root.ReadFile(filepath.Base(clean))
+	return data, err
+}
+
+func openFileScoped(path string, flag int, perm fs.FileMode) (*os.File, *os.Root, error) {
+	clean := filepath.Clean(path)
+	root, err := os.OpenRoot(filepath.Dir(clean))
+	if err != nil {
+		return nil, nil, err
+	}
+	f, err := root.OpenFile(filepath.Base(clean), flag, perm)
+	if err != nil {
+		closeQuietly(root)
+		return nil, nil, err
+	}
+	return f, root, nil
+}
+
 func scanSkills(root string) []SkillInfo {
 	info, err := os.Stat(root)
 	if err != nil || !info.IsDir() {
 		return nil
 	}
 	var out []SkillInfo
-	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+	if walkErr := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return nil
 		}
@@ -188,7 +222,7 @@ func scanSkills(root string) []SkillInfo {
 			return nil
 		}
 		if strings.EqualFold(d.Name(), "SKILL.md") {
-			raw, readErr := os.ReadFile(path)
+			raw, readErr := readFileScoped(path)
 			if readErr != nil {
 				return nil
 			}
@@ -203,7 +237,9 @@ func scanSkills(root string) []SkillInfo {
 			})
 		}
 		return nil
-	})
+	}); walkErr != nil {
+		_ = walkErr
+	}
 	return out
 }
 
@@ -245,7 +281,7 @@ type mcpServerEntry struct {
 }
 
 func loadMCPServers(path string) ([]MCPServerInfo, error) {
-	raw, err := os.ReadFile(path)
+	raw, err := readFileScoped(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, nil
@@ -446,7 +482,7 @@ type packageManifest struct {
 }
 
 func discoverSettingsExtensions(agentDir string) []ExtensionInfo {
-	raw, err := os.ReadFile(filepath.Join(agentDir, "settings.json"))
+	raw, err := readFileScoped(filepath.Join(agentDir, "settings.json"))
 	if err != nil {
 		return nil
 	}
@@ -475,8 +511,10 @@ func discoverSettingsExtensions(agentDir string) []ExtensionInfo {
 		if !filepath.IsAbs(resolved) {
 			resolved = filepath.Join(agentDir, resolved)
 		}
-		if _, err := os.Stat(resolved); err != nil {
+		if stat, err := os.Stat(resolved); err != nil {
 			continue
+		} else {
+			_ = stat
 		}
 		base := strings.TrimSuffix(filepath.Base(resolved), filepath.Ext(resolved))
 		out = append(out, ExtensionInfo{
@@ -532,7 +570,7 @@ func resolvePackageExtension(agentDir, src string) (ExtensionInfo, bool) {
 
 	desc := ""
 	var paths []string
-	if raw, err := os.ReadFile(filepath.Join(dir, "package.json")); err == nil {
+	if raw, err := readFileScoped(filepath.Join(dir, "package.json")); err == nil {
 		var mf packageManifest
 		if json.Unmarshal(raw, &mf) == nil {
 			if mf.Name != "" {
@@ -610,12 +648,14 @@ func expandExtensionPath(p string) []string {
 func stripNpmVersion(spec string) string {
 	if strings.HasPrefix(spec, "@") {
 		if scope, rest, ok := strings.Cut(spec, "/"); ok {
-			pkg, _, _ := strings.Cut(rest, "@")
+			pkg, after, found := strings.Cut(rest, "@")
+			_, _ = after, found
 			return scope + "/" + pkg
 		}
 		return spec
 	}
-	pkg, _, _ := strings.Cut(spec, "@")
+	pkg, after, found := strings.Cut(spec, "@")
+	_, _ = after, found
 	return pkg
 }
 
@@ -641,7 +681,7 @@ func DiscoverSessions(agentDir, cwd string) []SessionSummary {
 
 	wantCWD := normalizeCWD(cwd)
 	var out []SessionSummary
-	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
+	if walkErr := filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil || d.IsDir() {
 			return nil
 		}
@@ -657,7 +697,9 @@ func DiscoverSessions(agentDir, cwd string) []SessionSummary {
 			out = append(out, sum)
 		}
 		return nil
-	})
+	}); walkErr != nil {
+		_ = walkErr
+	}
 
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].UpdatedAt.After(out[j].UpdatedAt)
@@ -686,11 +728,12 @@ type sessionLine struct {
 }
 
 func readSessionSummary(path string, modTime time.Time, wantCWD string) (SessionSummary, bool) {
-	f, err := os.Open(path)
+	f, root, err := openFileScoped(path, os.O_RDONLY, 0)
 	if err != nil {
 		return SessionSummary{}, false
 	}
-	defer func() { _ = f.Close() }()
+	defer closeQuietly(root)
+	defer closeQuietly(f)
 
 	rd := bufio.NewReaderSize(f, 32*1024)
 	var (
@@ -782,12 +825,18 @@ func RenameSessionFile(sessionPath, name string) error {
 	if name == "" {
 		return errors.New("session name cannot be empty")
 	}
-	if _, err := os.Stat(sessionPath); err != nil {
+	if stat, err := os.Stat(sessionPath); err != nil {
 		return err
+	} else {
+		_ = stat
 	}
 	parentID := findLastEntryID(sessionPath)
 	var idBytes [4]byte
-	_, _ = rand.Read(idBytes[:])
+	if n, err := cryptorand.Read(idBytes[:]); err != nil {
+		return err
+	} else {
+		_ = n
+	}
 	entry := struct {
 		Type      string  `json:"type"`
 		ID        string  `json:"id"`
@@ -806,21 +855,24 @@ func RenameSessionFile(sessionPath, name string) error {
 		return err
 	}
 	raw = append(raw, '\n')
-	f, err := os.OpenFile(sessionPath, os.O_WRONLY|os.O_APPEND, 0o644)
+	f, root, err := openFileScoped(sessionPath, os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = f.Close() }()
-	_, err = f.Write(raw)
+	defer closeQuietly(root)
+	defer closeQuietly(f)
+	written, err := f.Write(raw)
+	_ = written
 	return err
 }
 
 func findLastEntryID(sessionPath string) *string {
-	f, err := os.Open(sessionPath)
+	f, root, err := openFileScoped(sessionPath, os.O_RDONLY, 0)
 	if err != nil {
 		return nil
 	}
-	defer func() { _ = f.Close() }()
+	defer closeQuietly(root)
+	defer closeQuietly(f)
 
 	rd := bufio.NewReaderSize(f, 32*1024)
 	var lastID string

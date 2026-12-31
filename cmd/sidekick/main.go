@@ -37,6 +37,11 @@ var (
 	procSetWindowPos          = user32DLL.NewProc("SetWindowPos")
 )
 
+func callWin32(proc *syscall.LazyProc, args ...uintptr) {
+	r1, r2, err := proc.Call(args...)
+	_, _, _ = r1, r2, err
+}
+
 func disableWindowShadow(hwnd uintptr) {
 	if hwnd == 0 {
 		return
@@ -48,9 +53,9 @@ func disableWindowShadow(hwnd uintptr) {
 		dwmwcpDoNotRound            = 1
 	)
 	policy := int32(dwmncrpDisabled)
-	_, _, _ = procDwmSetWindowAttribute.Call(hwnd, dwmwaNCRenderingPolicy, uintptr(unsafe.Pointer(&policy)), unsafe.Sizeof(policy))
+	callWin32(procDwmSetWindowAttribute, hwnd, dwmwaNCRenderingPolicy, uintptr(unsafe.Pointer(&policy)), unsafe.Sizeof(policy))
 	corner := int32(dwmwcpDoNotRound)
-	_, _, _ = procDwmSetWindowAttribute.Call(hwnd, dwmwaWindowCornerPreference, uintptr(unsafe.Pointer(&corner)), unsafe.Sizeof(corner))
+	callWin32(procDwmSetWindowAttribute, hwnd, dwmwaWindowCornerPreference, uintptr(unsafe.Pointer(&corner)), unsafe.Sizeof(corner))
 }
 
 func applyTopMostWin32(hwnd uintptr, top bool) {
@@ -70,7 +75,7 @@ func applyTopMostWin32(hwnd uintptr, top bool) {
 	if top {
 		insertAfter = hwndTopmost
 	}
-	_, _, _ = procSetWindowPos.Call(hwnd, insertAfter, 0, 0, 0, 0, flags)
+	callWin32(procSetWindowPos, hwnd, insertAfter, 0, 0, 0, 0, flags)
 }
 
 func resolveRepoRoot() string {
@@ -128,12 +133,15 @@ type sidekickApp struct {
 	rpcMu          sync.Mutex
 	rpcGen         atomic.Uint64
 	client         *rpc.Client
+	ctx            context.Context
+	cancel         context.CancelFunc
 
 	initOnce   sync.Once
 	invalidate func()
 }
 
 func newSidekickApp() *sidekickApp {
+	appCtx, appCancel := context.WithCancel(context.TODO())
 	root := resolveRepoRoot()
 	extPath := filepath.Join(root, "extensions", "index.ts")
 	if info, err := os.Stat(extPath); err != nil || info.IsDir() {
@@ -166,6 +174,8 @@ func newSidekickApp() *sidekickApp {
 		store:       chat.NewStore(),
 		cfgTab:      "ext",
 		glassSlider: float64(cfg.GlassAlpha) * 100.0,
+		ctx:         appCtx,
+		cancel:      appCancel,
 	}
 }
 
@@ -206,11 +216,13 @@ func (a *sidekickApp) startPiWithArgs(args []string) {
 	a.rpcMu.Unlock()
 
 	if old != nil {
-		_ = old.Close()
+		if err := old.Close(); err != nil {
+			log.Printf("rpc close warning: %v", err)
+		}
 	}
 
 	a.store.SetConnected(false)
-	client, err := rpc.StartProcess("pi", args, a.repoRoot, func(ev rpc.Event) {
+	client, err := rpc.StartProcess(args, a.repoRoot, func(ev rpc.Event) {
 		if a.rpcGen.Load() != gen {
 			return
 		}
@@ -235,7 +247,7 @@ func (a *sidekickApp) syncPiMeta(c *rpc.Client, gen uint64) {
 	if c == nil || (gen != 0 && a.rpcGen.Load() != gen) {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(a.ctx, 10*time.Second)
 	defer cancel()
 
 	if st, err := c.GetState(ctx); err == nil && (gen == 0 || a.rpcGen.Load() == gen) {
@@ -273,7 +285,7 @@ func (a *sidekickApp) selectSession(sess discovery.SessionSummary) {
 	}
 	a.activePanel = ""
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(a.ctx, 10*time.Second)
 		defer cancel()
 		cancelled, err := c.SwitchSession(ctx, sess.FilePath)
 		if err != nil {
@@ -307,7 +319,7 @@ func (a *sidekickApp) renameSession(sess discovery.SessionSummary, newName strin
 		c := a.currentClient()
 		if c != nil {
 			go func() {
-				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				ctx, cancel := context.WithTimeout(a.ctx, 5*time.Second)
 				defer cancel()
 				if err := c.SetSessionName(ctx, name); err != nil {
 					a.store.AddSystemMessage("rename session error: " + err.Error())
@@ -333,11 +345,13 @@ func (a *sidekickApp) selectModel(m rpc.ModelInfo) {
 		return
 	}
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(a.ctx, 10*time.Second)
 		defer cancel()
-		if _, err := c.SetModel(ctx, m.Provider, m.ID); err != nil {
+		if model, err := c.SetModel(ctx, m.Provider, m.ID); err != nil {
 			a.store.AddSystemMessage("set model error: " + err.Error())
 			return
+		} else {
+			_ = model
 		}
 		a.syncPiMeta(c, 0)
 	}()
@@ -350,7 +364,7 @@ func (a *sidekickApp) selectThinkingLevel(level string) {
 	}
 	a.thinkDropdownOpen = false
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(a.ctx, 10*time.Second)
 		defer cancel()
 		if err := c.SetThinkingLevel(ctx, level); err != nil {
 			a.store.AddSystemMessage("set thinking error: " + err.Error())
@@ -383,7 +397,12 @@ func (a *sidekickApp) stopPi() {
 	a.client = nil
 	a.rpcMu.Unlock()
 	if c != nil {
-		_ = c.Close()
+		if err := c.Close(); err != nil {
+			log.Printf("rpc close warning: %v", err)
+		}
+	}
+	if a.cancel != nil {
+		a.cancel()
 	}
 }
 
@@ -414,10 +433,12 @@ func (a *sidekickApp) sendPrompt(text string) {
 		behavior = "steer"
 	}
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		ctx, cancel := context.WithTimeout(a.ctx, 15*time.Second)
 		defer cancel()
-		if _, err := c.Prompt(ctx, msg, behavior); err != nil {
+		if disp, err := c.Prompt(ctx, msg, behavior); err != nil {
 			a.store.AddSystemMessage("prompt error: " + err.Error())
+		} else {
+			_ = disp
 		}
 	}()
 }
@@ -431,10 +452,12 @@ func (a *sidekickApp) sendInternalCommand(cmd string) {
 	}
 	a.thinkDropdownOpen = false
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		ctx, cancel := context.WithTimeout(a.ctx, 15*time.Second)
 		defer cancel()
-		if _, err := c.Prompt(ctx, cmd, ""); err != nil {
+		if disp, err := c.Prompt(ctx, cmd, ""); err != nil {
 			a.store.AddSystemMessage("command error: " + err.Error())
+		} else {
+			_ = disp
 		}
 	}()
 }
@@ -445,7 +468,7 @@ func (a *sidekickApp) abortRun() {
 		return
 	}
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(a.ctx, 5*time.Second)
 		defer cancel()
 		if err := c.Abort(ctx); err != nil {
 			a.store.AddSystemMessage("abort error: " + err.Error())
@@ -460,7 +483,7 @@ func (a *sidekickApp) newSession() {
 		return
 	}
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(a.ctx, 5*time.Second)
 		defer cancel()
 		if err := c.NewSession(ctx); err != nil {
 			a.store.AddSystemMessage("new session error: " + err.Error())
@@ -503,7 +526,9 @@ func (a *sidekickApp) respondUICancel(id string) {
 		return
 	}
 	go func() {
-		_ = c.RespondUICancel(id)
+		if err := c.RespondUICancel(id); err != nil {
+			a.store.AddSystemMessage("ui cancel error: " + err.Error())
+		}
 	}()
 }
 
@@ -528,26 +553,11 @@ func (a *sidekickApp) setTransparent(v bool) {
 
 // --- Shared Krono primitives -------------------------------------------------
 
-func flatBtn(c *ui.Context, p chat.Palette, label string) bool {
+func flatBtnStyled(c *ui.Context, p chat.Palette, label string, accent ui.Color, active bool, idleFg ui.Color) bool {
 	btn := ui.ButtonBase(c).Radius(0).Padding(4, 8)
 	bg := p.Card
 	border := p.Border
-	fg := p.Soft
-	if btn.Hovered() {
-		bg = p.Hover
-		border = p.Muted
-		fg = p.Fg
-	}
-	return btn.Background(bg).Border(1, border).Children(func() {
-		ui.Text(c, label).FontSize(10).Font("Cascadia Mono").Bold().TextColor(fg)
-	}).Clicked()
-}
-
-func flatBtnAccent(c *ui.Context, p chat.Palette, label string, accent ui.Color, active bool) bool {
-	btn := ui.ButtonBase(c).Radius(0).Padding(4, 8)
-	bg := p.Card
-	border := p.Border
-	fg := p.Muted
+	fg := idleFg
 	if active {
 		bg = p.Surface
 		border = accent
@@ -560,6 +570,14 @@ func flatBtnAccent(c *ui.Context, p chat.Palette, label string, accent ui.Color,
 	return btn.Background(bg).Border(1, border).Children(func() {
 		ui.Text(c, label).FontSize(10).Font("Cascadia Mono").Bold().TextColor(fg)
 	}).Clicked()
+}
+
+func flatBtn(c *ui.Context, p chat.Palette, label string) bool {
+	return flatBtnStyled(c, p, label, p.Border, false, p.Soft)
+}
+
+func flatBtnAccent(c *ui.Context, p chat.Palette, label string, accent ui.Color, active bool) bool {
+	return flatBtnStyled(c, p, label, accent, active, p.Muted)
 }
 
 func segTabBtn(c *ui.Context, p chat.Palette, label string, active bool) bool {
@@ -831,7 +849,8 @@ func (a *sidekickApp) viewStatusStrip(c *ui.Context, p chat.Palette, snap chat.S
 			rail = p.Green
 		}
 		status = strings.Replace(status, "Sidekick ", "", 1)
-		if before, _, ok := strings.Cut(status, " · "); ok {
+		if before, after, ok := strings.Cut(status, " · "); ok {
+			_ = after
 			status = before
 		}
 	default:
@@ -1108,16 +1127,22 @@ func (a *sidekickApp) viewSessionsPanel(c *ui.Context, p chat.Palette, snap chat
 			})
 		})
 
-		ui.Row(c).FillWidth().Padding(8, 10).AlignItems(ui.Center).Justify(ui.SpaceBetween).Background(p.Card).
-			BorderWidth(1, 0, 0, 0).BorderColor(p.Border).Children(func() {
-			if flatBtn(c, p, "REFRESH") {
-				a.refreshSessions()
-			}
-			if flatBtn(c, p, "BACK") {
-				a.renamingSessionPath = ""
-				a.activePanel = ""
-			}
+		panelFooter(c, p, a.refreshSessions, func() {
+			a.renamingSessionPath = ""
+			a.activePanel = ""
 		})
+	})
+}
+
+func panelFooter(c *ui.Context, p chat.Palette, onRefresh, onBack func()) {
+	ui.Row(c).FillWidth().Padding(8, 10).AlignItems(ui.Center).Justify(ui.SpaceBetween).Background(p.Card).
+		BorderWidth(1, 0, 0, 0).BorderColor(p.Border).Children(func() {
+		if flatBtn(c, p, "REFRESH") {
+			onRefresh()
+		}
+		if flatBtn(c, p, "BACK") {
+			onBack()
+		}
 	})
 }
 
@@ -1142,14 +1167,10 @@ func (a *sidekickApp) viewModelsPanel(c *ui.Context, p chat.Palette, snap chat.S
 			})
 		})
 
-		ui.Row(c).FillWidth().Padding(8, 10).AlignItems(ui.Center).Justify(ui.SpaceBetween).Background(p.Card).
-			BorderWidth(1, 0, 0, 0).BorderColor(p.Border).Children(func() {
-			if flatBtn(c, p, "REFRESH") {
-				go a.syncPiMeta(a.currentClient(), 0)
-			}
-			if flatBtn(c, p, "BACK") {
-				a.activePanel = ""
-			}
+		panelFooter(c, p, func() {
+			go a.syncPiMeta(a.currentClient(), 0)
+		}, func() {
+			a.activePanel = ""
 		})
 	})
 }

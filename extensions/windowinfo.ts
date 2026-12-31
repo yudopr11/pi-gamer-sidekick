@@ -14,13 +14,14 @@
 import { execFile } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
+import { basename } from "./identity.ts";
 import type { DisplayInfo } from "./state.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const WIN_DIR = join(HERE, "win");
 
 /** Raw shape returned by the PowerShell shim. PascalCase: it is .NET JSON. */
-export interface RawWindow {
+interface RawWindow {
 	Hwnd: number;
 	Title: string;
 	Pid: number;
@@ -304,11 +305,6 @@ export function formatWindowChoice(w: WindowInfo): string {
 	const exe = basename(w.owner.path || w.owner.name) || "?";
 	const b = w.bounds;
 	return `[${exe}] ${truncate(w.title.trim(), 46)}  ${b.width}x${b.height} @ (${b.x},${b.y})`;
-}
-
-function basename(p: string): string {
-	const parts = p.split(/[\\/]/).filter(Boolean);
-	return parts.length > 0 ? (parts[parts.length - 1] as string) : "";
 }
 
 function truncate(s: string, n: number): string {

@@ -51,3 +51,16 @@ if ($needsBuild) {
 }
 
 if (-not ('GsWin32' -as [type])) { Add-Type -Path $dll }
+
+function Format-GsShot($shot) {
+    if ($null -eq $shot) { 'null' } else {
+        [ordered]@{
+            jpeg         = $shot.Jpeg
+            width        = $shot.Width
+            height       = $shot.Height
+            sourceWidth  = $shot.SourceWidth
+            sourceHeight = $shot.SourceHeight
+            redMean      = $shot.RedMean
+        } | ConvertTo-Json -Compress
+    }
+}

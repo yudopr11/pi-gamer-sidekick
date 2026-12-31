@@ -43,5 +43,7 @@ test("unusable basename degrades instead of throwing", () => {
 test("empty session name is never produced", () => {
 	for (const p of ["", "/", "\\\\", "   ", "C:\\\\"]) {
 		const id = gameIdentity(p);
+		assert.ok(id.exe.length > 0, `empty exe for ${JSON.stringify(p)}`);
+		assert.ok(id.slug.length > 0, `empty slug for ${JSON.stringify(p)}`);
 	}
 });

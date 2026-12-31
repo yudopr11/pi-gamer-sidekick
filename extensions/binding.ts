@@ -80,28 +80,33 @@ export interface RestoreBindingDeps {
 	resolveDisplays?: typeof resolveDisplays;
 }
 
-export async function restoreBinding(
-	state: SidekickState,
-	entries: unknown,
-	deps: RestoreBindingDeps = {},
-): Promise<GameIdentity | null> {
-	if (!Array.isArray(entries) || state.binding) return null;
-
-	let stored: StoredBinding | null = null;
+function findLastBinding(entries: unknown): StoredBinding | null {
+	if (!Array.isArray(entries)) return null;
 	for (let i = entries.length - 1; i >= 0; i--) {
 		const entry = entries[i] as
 			| { type?: string; customType?: string; data?: StoredBinding }
 			| undefined;
 		if (entry?.type === "custom" && entry.customType === BINDING_ENTRY && entry.data?.slug) {
-			stored = entry.data;
-			break;
+			return entry.data;
 		}
 	}
-	if (!stored || !state.available) return null;
+	return null;
+}
 
-	const live = (await (deps.listWindows ?? listWindows)())
+export async function restoreBinding(
+	state: SidekickState,
+	entries: unknown,
+	deps: RestoreBindingDeps = {},
+): Promise<GameIdentity | null> {
+	if (state.binding || !state.available) return null;
+
+	const stored = findLastBinding(entries);
+	if (!stored) return null;
+
+	const allWindows = await (deps.listWindows ?? listWindows)();
+	const live = allWindows
 		.filter(isPickableWindow)
-		.find((w) => gameIdentity(w.owner?.path || w.owner?.name || w.title).slug === stored?.slug);
+		.find((w) => gameIdentity(w.owner?.path || w.owner?.name || w.title).slug === stored.slug);
 	if (!live || state.binding) return null;
 
 	const identity = gameIdentity(live.owner?.path || live.owner?.name || live.title);

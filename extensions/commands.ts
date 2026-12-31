@@ -46,10 +46,10 @@ const HELP = [
 ].join("\n");
 
 /** How the two modes read on a status line and in a notification. */
-const MODE_LABEL: Record<CaptureMode, string> = {
+const MODE_LABEL = {
 	auto: "on request only",
 	always: "every message",
-};
+} satisfies Record<CaptureMode, string>;
 
 export function registerCommands(pi: ExtensionAPI, state: SidekickState): void {
 	pi.registerCommand("gs", {
@@ -251,16 +251,12 @@ function cmdFrames(state: SidekickState, ctx: ExtensionCommandContext): void {
 // /gs play — the binding flow (PRD §6.1)
 // ---------------------------------------------------------------------------
 
-async function cmdPlay(state: SidekickState, query: string, ctx: ExtensionCommandContext): Promise<void> {
-	if (!state.available) {
-		ctx.ui.notify(`Gamer Sidekick is off: ${state.disabledReason ?? "still starting up"}`, "error");
-		return;
-	}
-
-	const windows = (await listWindows()).filter(isPickableWindow);
+async function pickWindow(query: string, ctx: ExtensionCommandContext): Promise<WindowInfo | null> {
+	const allWindows = await listWindows();
+	const windows = allWindows.filter(isPickableWindow);
 	if (windows.length === 0) {
 		ctx.ui.notify("No capturable windows found. Run /gs setup to diagnose.", "error");
-		return;
+		return null;
 	}
 
 	const ordered = sortWindows(filterWindows(windows, query), query);
@@ -268,28 +264,42 @@ async function cmdPlay(state: SidekickState, query: string, ctx: ExtensionComman
 	// them click it again.
 	let chosen = ordered[0] as WindowInfo;
 	if (ordered.length > 1) {
+		const labels = ordered.map(formatWindowChoice);
 		const picked = await ctx.ui.select(
 			"Which game window?",
-			ordered.map(formatWindowChoice),
+			labels,
 			// Without a timeout a driver that cannot render the picker (RPC mode,
 			// or an IDE integration) waits forever. The default is "nothing picked".
 			{ timeout: 180_000 },
 		);
-		if (!picked) return;
-		const index = ordered.map(formatWindowChoice).indexOf(picked);
+		if (!picked) return null;
+		const index = labels.indexOf(picked);
 		chosen = ordered[index] ?? chosen;
 	}
+	return chosen;
+}
 
+async function resolveBindingDisplay(bounds: WindowInfo["bounds"], ctx: ExtensionCommandContext) {
 	const resolved = await resolveDisplays();
 	if (!resolved) {
 		ctx.ui.notify("Could not resolve display geometry — capture may be misaligned. /gs display can force one.", "warning");
-	} else if (resolved.warning) {
-		ctx.ui.notify(resolved.warning, "warning");
+		return null;
+	}
+	if (resolved.warning) ctx.ui.notify(resolved.warning, "warning");
+	return displayFor(resolved.displays, bounds);
+}
+
+async function cmdPlay(state: SidekickState, query: string, ctx: ExtensionCommandContext): Promise<void> {
+	if (!state.available) {
+		ctx.ui.notify(`Gamer Sidekick is off: ${state.disabledReason ?? "still starting up"}`, "error");
+		return;
 	}
 
+	const chosen = await pickWindow(query, ctx);
+	if (!chosen) return;
+
+	const display = await resolveBindingDisplay(chosen.bounds, ctx);
 	const identity = gameIdentity(chosen.owner?.path || chosen.owner?.name || chosen.title);
-	const displays = resolved?.displays ?? [];
-	const display = displayFor(displays, chosen.bounds);
 
 	const binding: Binding = {
 		hwnd: chosen.id,
@@ -325,7 +335,7 @@ async function cmdPlay(state: SidekickState, query: string, ctx: ExtensionComman
 	// saying "no game bound" right through a bind that succeeded — which reads
 	// as a failure and sends the player looking for a second one.
 	ctx.ui.setStatus("gamer-sidekick", statusText(state));
-	await ctx.ui.notify(
+	ctx.ui.notify(
 		`Capturing ${identity.exe} — "${binding.title}" ${formatSize({ width: binding.bounds.width, height: binding.bounds.height })} on ${displayNote}. Ask a question and the frame comes with it.`,
 		"info",
 	);

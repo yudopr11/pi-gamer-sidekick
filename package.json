@@ -37,6 +37,13 @@
     "test": "node --test --experimental-strip-types \"test/*.test.ts\"",
     "check": "tsc --noEmit"
   },
+  "knip": {
+    "entry": [
+      "extensions/index.ts",
+      "scratch/*.ts"
+    ],
+    "ignoreExportsUsedInFile": true
+  },
   "files": [
     "extensions",
     "prompts",

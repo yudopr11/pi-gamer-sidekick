@@ -90,13 +90,6 @@ type rawRecord struct {
 		Type  string `json:"type"`
 		Delta string `json:"delta"`
 	} `json:"assistantMessageEvent"`
-	Method     string   `json:"method"`
-	Title      string   `json:"title"`
-	Message    string   `json:"message"`
-	Options    []string `json:"options"`
-	StatusKey  string   `json:"statusKey"`
-	StatusText string   `json:"statusText"`
-	NotifyType string   `json:"notifyType"`
 }
 
 // Client manages a bidirectional JSONL connection to `pi --mode rpc`.
@@ -128,12 +121,18 @@ func NewStreamClient(stdin io.WriteCloser, stdout io.ReadCloser, onEvent func(Ev
 	return c
 }
 
-// StartProcess spawns `pi` (or the given binary) in RPC mode and connects a Client to it.
-func StartProcess(command string, args []string, cwd string, onEvent func(Event)) (*Client, error) {
-	if strings.TrimSpace(command) == "" {
-		command = "pi"
+func closeQuietly(c io.Closer) {
+	if c == nil {
+		return
 	}
-	cmd := exec.Command(command, args...)
+	if err := c.Close(); err != nil {
+		_ = err
+	}
+}
+
+// StartProcess spawns `pi` in RPC mode and connects a Client to it.
+func StartProcess(args []string, cwd string, onEvent func(Event)) (*Client, error) {
+	cmd := exec.Command("pi", args...)
 	if strings.TrimSpace(cwd) != "" {
 		cmd.Dir = cwd
 	}
@@ -145,18 +144,18 @@ func StartProcess(command string, args []string, cwd string, onEvent func(Event)
 	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		_ = stdin.Close()
+		closeQuietly(stdin)
 		return nil, fmt.Errorf("rpc stdout pipe: %w", err)
 	}
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
-		_ = stdin.Close()
-		_ = stdout.Close()
+		closeQuietly(stdin)
+		closeQuietly(stdout)
 		return nil, fmt.Errorf("rpc stderr pipe: %w", err)
 	}
 
 	if err := cmd.Start(); err != nil {
-		return nil, fmt.Errorf("start %s: %w", command, err)
+		return nil, fmt.Errorf("start pi: %w", err)
 	}
 
 	c := &Client{
@@ -192,7 +191,9 @@ func (c *Client) readLoop() {
 	defer func() {
 		c.failPending(errors.New("rpc stream closed"))
 		if c.cmd != nil {
-			_ = c.cmd.Wait()
+			if err := c.cmd.Wait(); err != nil {
+				_ = err
+			}
 		}
 		if c.onEvent != nil {
 			c.onEvent(Event{Type: "rpc_closed"})
@@ -216,6 +217,25 @@ func (c *Client) readLoop() {
 	}
 }
 
+func (c *Client) dispatchResponse(rec rawRecord) {
+	c.pendMu.Lock()
+	ch, ok := c.pending[rec.ID]
+	if ok {
+		delete(c.pending, rec.ID)
+	}
+	c.pendMu.Unlock()
+	if ok {
+		ch <- rpcResponse{
+			ID:      rec.ID,
+			Type:    rec.Type,
+			Command: rec.Command,
+			Success: rec.Success,
+			Data:    rec.Data,
+			Error:   rec.Error,
+		}
+	}
+}
+
 func (c *Client) handleLine(data []byte) {
 	var rec rawRecord
 	if err := json.Unmarshal(data, &rec); err != nil {
@@ -223,22 +243,7 @@ func (c *Client) handleLine(data []byte) {
 	}
 
 	if rec.Type == "response" && rec.ID != "" {
-		c.pendMu.Lock()
-		ch, ok := c.pending[rec.ID]
-		if ok {
-			delete(c.pending, rec.ID)
-		}
-		c.pendMu.Unlock()
-		if ok {
-			ch <- rpcResponse{
-				ID:      rec.ID,
-				Type:    rec.Type,
-				Command: rec.Command,
-				Success: rec.Success,
-				Data:    rec.Data,
-				Error:   rec.Error,
-			}
-		}
+		c.dispatchResponse(rec)
 		return
 	}
 
@@ -270,19 +275,13 @@ func (c *Client) handleLine(data []byte) {
 	case "agent_start", "agent_end", "agent_settled":
 		c.onEvent(Event{Type: rec.Type})
 	case "extension_ui_request":
-		c.onEvent(Event{
-			Type: "extension_ui_request",
-			UI: &ExtensionUIRequest{
-				ID:         rec.ID,
-				Method:     rec.Method,
-				Title:      rec.Title,
-				Message:    rec.Message,
-				Options:    rec.Options,
-				StatusKey:  rec.StatusKey,
-				StatusText: rec.StatusText,
-				NotifyType: rec.NotifyType,
-			},
-		})
+		var uiReq ExtensionUIRequest
+		if err := json.Unmarshal(data, &uiReq); err == nil {
+			c.onEvent(Event{
+				Type: "extension_ui_request",
+				UI:   &uiReq,
+			})
+		}
 	}
 }
 
@@ -303,8 +302,14 @@ func (c *Client) writeJSON(payload any) error {
 	raw = append(raw, '\n')
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
-	_, err = c.stdin.Write(raw)
-	return err
+	n, err := c.stdin.Write(raw)
+	if err != nil {
+		return err
+	}
+	if n < len(raw) {
+		return io.ErrShortWrite
+	}
+	return nil
 }
 
 func (c *Client) call(ctx context.Context, payload map[string]any) (rpcResponse, error) {
@@ -366,20 +371,24 @@ func (c *Client) Prompt(ctx context.Context, message, streamingBehavior string) 
 		Disposition string `json:"disposition"`
 	}
 	if len(resp.Data) > 0 {
-		_ = json.Unmarshal(resp.Data, &data)
+		if err := json.Unmarshal(resp.Data, &data); err != nil {
+			return "", err
+		}
 	}
 	return data.Disposition, nil
 }
 
 // Abort aborts the active run.
 func (c *Client) Abort(ctx context.Context) error {
-	_, err := c.call(ctx, map[string]any{"type": "abort"})
+	resp, err := c.call(ctx, map[string]any{"type": "abort"})
+	_ = resp
 	return err
 }
 
 // NewSession starts a fresh session inside the active Pi process.
 func (c *Client) NewSession(ctx context.Context) error {
-	_, err := c.call(ctx, map[string]any{"type": "new_session"})
+	resp, err := c.call(ctx, map[string]any{"type": "new_session"})
+	_ = resp
 	return err
 }
 
@@ -453,19 +462,21 @@ func (c *Client) GetAvailableThinkingLevels(ctx context.Context) ([]string, erro
 
 // SetThinkingLevel updates the reasoning/thinking level for the active session.
 func (c *Client) SetThinkingLevel(ctx context.Context, level string) error {
-	_, err := c.call(ctx, map[string]any{
+	resp, err := c.call(ctx, map[string]any{
 		"type":  "set_thinking_level",
 		"level": level,
 	})
+	_ = resp
 	return err
 }
 
 // SetSessionName sets the display name of the active Pi session.
 func (c *Client) SetSessionName(ctx context.Context, name string) error {
-	_, err := c.call(ctx, map[string]any{
+	resp, err := c.call(ctx, map[string]any{
 		"type": "set_session_name",
 		"name": strings.TrimSpace(name),
 	})
+	_ = resp
 	return err
 }
 
@@ -482,7 +493,9 @@ func (c *Client) SwitchSession(ctx context.Context, sessionPath string) (bool, e
 		Cancelled bool `json:"cancelled"`
 	}
 	if len(resp.Data) > 0 {
-		_ = json.Unmarshal(resp.Data, &data)
+		if err := json.Unmarshal(resp.Data, &data); err != nil {
+			return false, err
+		}
 	}
 	return data.Cancelled, nil
 }

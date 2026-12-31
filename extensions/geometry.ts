@@ -14,9 +14,6 @@ export const MAX_LONG_EDGE = 1280;
 /** JPEG quality used for the re-encode. */
 export const JPEG_QUALITY = 80;
 
-/** Per-image request budget in seconds. Over this, E10 fires. */
-export const CAPTURE_BUDGET_MS = 3000;
-
 export interface Size {
 	width: number;
 	height: number;

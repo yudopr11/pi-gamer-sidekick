@@ -2,6 +2,7 @@ package config
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 
@@ -74,7 +75,21 @@ func normalize(cfg Config) Config {
 
 // Load reads Config from path. If the file does not exist, Default() and existed=false are returned.
 func Load(path string) (Config, bool, error) {
-	raw, err := os.ReadFile(path)
+	cleanPath := filepath.Clean(path)
+	root, err := os.OpenRoot(filepath.Dir(cleanPath))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return Default(), false, nil
+		}
+		return Default(), false, err
+	}
+	defer func() {
+		if closeErr := root.Close(); closeErr != nil {
+			_ = closeErr
+		}
+	}()
+
+	raw, err := root.ReadFile(filepath.Base(cleanPath))
 	if err != nil {
 		if os.IsNotExist(err) {
 			return Default(), false, nil
@@ -85,13 +100,16 @@ func Load(path string) (Config, bool, error) {
 	if err := json.Unmarshal(raw, &cfg); err != nil {
 		return Default(), true, err
 	}
-	return normalize(cfg), true, nil
+	cfg = normalize(cfg)
+	return cfg, true, nil
 }
 
 // Save writes Config atomically to path.
 func Save(path string, cfg Config) error {
 	cfg = normalize(cfg)
-	if dir := filepath.Dir(path); dir != "" && dir != "." {
+	cleanPath := filepath.Clean(path)
+	dir := filepath.Dir(cleanPath)
+	if dir != "" && dir != "." {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return err
 		}
@@ -101,9 +119,24 @@ func Save(path string, cfg Config) error {
 		return err
 	}
 	raw = append(raw, '\n')
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o644); err != nil {
+
+	root, err := os.OpenRoot(dir)
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	defer func() {
+		if closeErr := root.Close(); closeErr != nil {
+			_ = closeErr
+		}
+	}()
+
+	base := filepath.Base(cleanPath)
+	tmpName := base + ".tmp"
+	if err := root.WriteFile(tmpName, raw, 0o644); err != nil {
+		return err
+	}
+	if err := os.Rename(filepath.Join(dir, tmpName), cleanPath); err != nil {
+		return fmt.Errorf("rename config: %w", err)
+	}
+	return nil
 }

@@ -28,7 +28,7 @@ import {
 import { captureWindowJpeg, displayFor, grabRegion, probeOccluders, queryWindow, resolveDisplays, type Shot } from "./windowinfo.ts";
 import { gameIdentity } from "./identity.ts";
 import { recordFrame } from "./ledger.ts";
-import type { CaptureFailure, Frame, FrameRecord, SidekickState } from "./state.ts";
+import type { Binding, CaptureFailure, Frame, FrameRecord, SidekickState } from "./state.ts";
 
 export interface CaptureDependencies {
 	queryWindow: typeof queryWindow;
@@ -44,6 +44,60 @@ export type CaptureOutcome = { ok: true; frame: Frame; elapsedMs: number } | { o
  * better to say "no frame" than to send one. (PRD §10 E4)
  */
 const BLACK_RED_MEAN = 2;
+
+async function resolveCropRect(binding: Binding, bounds: Binding["bounds"]): Promise<CropRect | null> {
+	const displayBounds = binding.display ?? { x: 0, y: 0, width: bounds.width, height: bounds.height };
+	const rect = cropRectFor(bounds, displayBounds);
+	if (rect) return rect;
+
+	// The window migrated to another display. Re-resolve exactly once, then
+	// give up rather than loop. (PRD §6.2.3)
+	const resolved = await resolveDisplays();
+	const match = resolved ? displayFor(resolved.displays, bounds) : null;
+	if (!match) return null;
+	binding.display = match;
+	binding.displayOverride = null;
+	return cropRectFor(bounds, match);
+}
+
+async function grabWindowOrRegion(
+	hwnd: number,
+	displayIndex: number,
+	rect: CropRect,
+): Promise<{ shot: Shot; coveredBy: string[] } | null> {
+	// Ask the window to draw itself before grabbing the display. Cropping a
+	// full-desktop shot records whatever is on top of the game, and for this
+	// package that is always the terminal holding the conversation — so half of
+	// every frame used to be pi. PrintWindow is the only way through an occluder.
+	let shot: Shot | null = await captureWindowJpeg(hwnd, MAX_LONG_EDGE, JPEG_QUALITY);
+	if (shot && shot.redMean < BLACK_RED_MEAN) shot = null;
+	if (shot) return { shot, coveredBy: [] };
+
+	// The window would not draw itself. Fall back to the region of the
+	// display it sits on — which records whatever is in the way, so ask what
+	// is in the way and let the caption say so.
+	const fallback = await grabRegion(displayIndex, rect, MAX_LONG_EDGE, JPEG_QUALITY);
+	if (!fallback) return null;
+	const coveredBy = await probeOccluders(hwnd);
+	return { shot: fallback, coveredBy };
+}
+
+async function resolveLiveWindow(
+	binding: Binding,
+	query: typeof queryWindow,
+	setBindingStale: (stale: boolean) => void,
+): Promise<{ ok: true; bounds: Binding["bounds"] } | { ok: false; failure: CaptureFailure }> {
+	const live = await query(binding.hwnd);
+	const liveOwner = live ? live.owner.path || live.owner.name : "";
+	if (!live || (liveOwner && gameIdentity(liveOwner).slug !== binding.identity.slug)) {
+		setBindingStale(true);
+		return { ok: false, failure: { kind: "stale-binding" } };
+	}
+	if (live.minimized || live.bounds.width === 0 || live.bounds.height === 0) {
+		return { ok: false, failure: { kind: "minimized" } };
+	}
+	return { ok: true, bounds: live.bounds };
+}
 
 /**
  * Capture the bound window's current frame.
@@ -67,63 +121,24 @@ export async function captureFrame(
 	// The HWND is never trusted. Windows recycles handles, so a binding written
 	// last week can point at an unrelated window today. One targeted query, not
 	// a full enumeration — this runs on the capture path. (PRD §11 R-5)
-	const live = await (options.queryWindow ?? queryWindow)(binding.hwnd);
-	if (!live) {
-		setBindingStale(true);
-		return { ok: false, failure: { kind: "stale-binding" }, elapsedMs: Date.now() - started };
-	}
-	const liveOwner = live.owner.path || live.owner.name;
-	if (liveOwner && gameIdentity(liveOwner).slug !== binding.identity.slug) {
-		setBindingStale(true);
-		return { ok: false, failure: { kind: "stale-binding" }, elapsedMs: Date.now() - started };
-	}
-	if (live.minimized || live.bounds.width === 0 || live.bounds.height === 0) {
-		return { ok: false, failure: { kind: "minimized" }, elapsedMs: Date.now() - started };
-	}
-	const bounds = live.bounds;
+	const resolved = await resolveLiveWindow(binding, options.queryWindow ?? queryWindow, setBindingStale);
+	if (!resolved.ok) return { ok: false, failure: resolved.failure, elapsedMs: Date.now() - started };
 
 	// --- DISPLAY -------------------------------------------------------------
 	const displayIndex = binding.displayOverride ?? binding.display?.index ?? 0;
-	const displayBounds = binding.display ?? { x: 0, y: 0, width: bounds.width, height: bounds.height };
-	let rect: CropRect | null = cropRectFor(bounds, displayBounds);
-	if (!rect) {
-		// The window migrated to another display. Re-resolve exactly once, then
-		// give up rather than loop. (PRD §6.2.3)
-		const resolved = await resolveDisplays();
-		const match = resolved ? displayFor(resolved.displays, bounds) : null;
-		if (!match) return { ok: false, failure: { kind: "off-display" }, elapsedMs: Date.now() - started };
-		binding.display = match;
-		binding.displayOverride = null;
-		rect = cropRectFor(bounds, match);
-		if (!rect) return { ok: false, failure: { kind: "off-display" }, elapsedMs: Date.now() - started };
-	}
+	const rect = await resolveCropRect(binding, resolved.bounds);
+	if (!rect) return { ok: false, failure: { kind: "off-display" }, elapsedMs: Date.now() - started };
 
 	// --- GRAB / SCALE / ENCODE ----------------------------------------------
-	// Ask the window to draw itself before grabbing the display. Cropping a
-	// full-desktop shot records whatever is on top of the game, and for this
-	// package that is always the terminal holding the conversation — so half of
-	// every frame used to be pi. PrintWindow is the only way through an occluder.
-	let shot: Shot | null = await captureWindowJpeg(binding.hwnd, MAX_LONG_EDGE, JPEG_QUALITY);
-	/** Window titles sitting on top of the game, if we had to fall back. */
-	let coveredBy: string[] = [];
-
-	if (shot && shot.redMean < BLACK_RED_MEAN) shot = null;
-
-	if (!shot) {
-		// The window would not draw itself. Fall back to the region of the
-		// display it sits on — which records whatever is in the way, so ask what
-		// is in the way and let the caption say so.
-		const fallback = await grabRegion(displayIndex, rect, MAX_LONG_EDGE, JPEG_QUALITY);
-		if (!fallback) {
-			return {
-				ok: false,
-				failure: { kind: "disabled", reason: "the window would not render and the display grab failed" },
-				elapsedMs: Date.now() - started,
-			};
-		}
-		shot = fallback;
-		coveredBy = await probeOccluders(binding.hwnd);
+	const grabbed = await grabWindowOrRegion(binding.hwnd, displayIndex, rect);
+	if (!grabbed) {
+		return {
+			ok: false,
+			failure: { kind: "disabled", reason: "the window would not render and the display grab failed" },
+			elapsedMs: Date.now() - started,
+		};
 	}
+	const { shot, coveredBy } = grabbed;
 
 	// --- BLACK FRAME CHECK ---------------------------------------------------
 	if (shot.redMean < BLACK_RED_MEAN) {

@@ -47,7 +47,7 @@ export function gameIdentity(ownerPath: string): GameIdentity {
 }
 
 /** Last path segment, tolerating both Windows and POSIX separators. */
-function basename(p: string): string {
+export function basename(p: string): string {
 	const parts = p.split(/[\\/]/).filter(Boolean);
-	return parts.length > 0 ? (parts[parts.length - 1] as string) : "";
+	return parts.at(-1) ?? "";
 }

@@ -15,12 +15,14 @@ import { captureFrame } from "../extensions/capture.ts";
 import { gameIdentity } from "../extensions/identity.ts";
 import { createState, type Binding } from "../extensions/state.ts";
 import { displayFor, listWindows, queryWindow, resolveDisplays, isPickableWindow } from "../extensions/windowinfo.ts";
+import { out as writeLine } from "./rpc-helper.ts";
 
 const t0 = Date.now();
-const log = (...a: unknown[]) => console.log(...a);
+const log = (msg: string) => writeLine(msg);
 
 log("── enumerating windows ──");
-const windows = (await listWindows()).filter(isPickableWindow);
+const allWindows = await listWindows();
+const windows = allWindows.filter(isPickableWindow);
 for (const w of windows) {
 	log(`  ${String(w.id).padStart(10)}  ${w.bounds.width}x${w.bounds.height}  ${w.owner.name}  "${w.title}"`);
 }

@@ -22,13 +22,4 @@ param(
 . (Join-Path $PSScriptRoot 'bootstrap.ps1')
 
 $shot = [GsWin32]::CaptureJpeg([long]$Hwnd, $MaxEdge, $Quality)
-if ($null -eq $shot) { 'null' } else {
-    [ordered]@{
-        jpeg         = $shot.Jpeg
-        width        = $shot.Width
-        height       = $shot.Height
-        sourceWidth  = $shot.SourceWidth
-        sourceHeight = $shot.SourceHeight
-        redMean      = $shot.RedMean
-    } | ConvertTo-Json -Compress
-}
+Format-GsShot $shot

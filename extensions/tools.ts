@@ -41,7 +41,7 @@ interface GameFrameDetails {
 }
 
 /** What the model is told about when it can see the game. One sentence, two modes. */
-export function describeMode(state: SidekickState): string {
+function describeMode(state: SidekickState): string {
 	if (state.captureMode === "always") {
 		return "Every message is being captured automatically, because the player asked for that. A frame arrives with each one; do not call game_frame.";
 	}
@@ -63,13 +63,118 @@ async function activeTool(state: SidekickState): Promise<{ active: boolean; reas
 	return { active: true, reason: "" };
 }
 
+async function executeGameFrame(
+	pi: ExtensionAPI,
+	state: SidekickState,
+	capture: typeof captureFrame,
+): Promise<{
+	content: Array<{ type: "text"; text: string } | { type: "image"; data: string; mimeType: string }>;
+	details: GameFrameDetails;
+}> {
+	const gate = await activeTool(state);
+	if (!gate.active) {
+		return {
+			content: [{ type: "text" as const, text: `No frame captured: ${gate.reason}.` }],
+			details: { error: gate.reason } satisfies GameFrameDetails,
+		};
+	}
+
+	const bindingAtStart = state.binding;
+	const rawHistorical = state.historyEnabled ? selectHistoryFrames(state.historyFrames) : [];
+	const outcome = await capture(state);
+	if (!outcome.ok) {
+		const reason = describeFailure(outcome.failure);
+		// A missing frame is information, not a crash. The model should tell
+		// the player why it is answering blind rather than invent an answer.
+		return {
+			content: [{ type: "text" as const, text: `No frame captured: ${reason}. Answer from what the player told you.` }],
+			details: { error: reason } satisfies GameFrameDetails,
+		};
+	}
+
+	const historical = state.binding === bindingAtStart ? rawHistorical : [];
+	state.framesAttached++;
+	const frame = outcome.frame;
+	// A tool result is not a conversation message, so nothing else in the
+	// transcript describes this frame. Without an entry here the ledger
+	// rebuilds from zero on the next process and `/gs frames` forgets it.
+	const content: Array<
+		{ type: "text"; text: string } | { type: "image"; data: string; mimeType: string }
+	> = historical.flatMap((snapshot) => [
+		{
+			type: "text" as const,
+			text: captionFor(snapshot)
+				.replace("[FRAME #", "[HISTORY #")
+				.replace("This is the current game state at the moment you asked.", "This is an earlier game state captured before you asked."),
+		},
+		{ type: "image" as const, data: snapshot.data, mimeType: snapshot.mimeType },
+	]);
+	content.push(
+		{ type: "text", text: captionFor(frame) },
+		{ type: "image", data: frame.data, mimeType: frame.mimeType },
+	);
+	for (const snapshot of historical) {
+		state.framesCaptured++;
+		state.frameLog.push(snapshot.record);
+		if (state.frameLog.length > 50) state.frameLog.shift();
+	}
+	state.framesAttached += historical.length;
+	pi.appendEntry(FRAME_ENTRY, { ...frame.record, reason: "tool" });
+	for (const snapshot of historical) {
+		pi.appendEntry(FRAME_ENTRY, { ...snapshot.record, reason: "history" });
+	}
+	return {
+		content,
+		details: {
+			id: frame.record.id,
+			exe: frame.record.exe,
+			capturedAt: new Date(frame.record.timestamp).toISOString(),
+			elapsedMs: outcome.elapsedMs,
+			bytes: frame.record.bytes,
+			imageTokens: frame.record.imageTokens,
+			reason: "tool",
+		} satisfies GameFrameDetails,
+	};
+}
+
+function executeGameWindow(state: SidekickState) {
+	const b = state.binding;
+	if (!state.available || !b) {
+		return {
+			content: [{ type: "text" as const, text: "No game window is bound. The user runs /gs play to pick one." }],
+			details: { bound: false } satisfies GameWindowDetails,
+		};
+	}
+	const details: GameWindowDetails = {
+		bound: true,
+		exe: b.identity.exe,
+		title: b.title,
+		hwnd: b.hwnd,
+		bounds: b.bounds,
+		displayIndex: b.displayOverride ?? b.display?.index ?? 0,
+		boundAt: b.boundAt,
+		framesCaptured: state.framesCaptured,
+	};
+	return {
+		content: [
+			{
+				type: "text" as const,
+				text:
+					`Bound window: ${b.identity.exe} "${b.title}" ${formatSize(b.bounds)} on display ${details.displayIndex}. ` +
+					`${state.framesCaptured} frame(s) captured in this conversation. ` +
+					`${describeMode(state)}`,
+			},
+		],
+		details,
+	};
+}
+
 export function registerTools(
 	pi: ExtensionAPI,
 	state: SidekickState,
 	// Injectable so the tests can drive the tool without a Windows desktop.
 	capture: typeof captureFrame = captureFrame,
 ): void {
-	// --- game_frame ----------------------------------------------------------
 	const gameFrame = defineTool({
 		name: "game_frame",
 		label: "Game Frame",
@@ -91,75 +196,9 @@ export function registerTools(
 		],
 		annotations: { readOnlyHint: true, openWorldHint: false },
 		parameters: Type.Object({}),
-
-		async execute(_toolCallId, _params, _signal, _onUpdate, _ctx) {
-			const gate = await activeTool(state);
-			if (!gate.active) {
-				return {
-					content: [{ type: "text", text: `No frame captured: ${gate.reason}.` }],
-					details: { error: gate.reason } satisfies GameFrameDetails,
-				};
-			}
-
-			const bindingAtStart = state.binding;
-			const rawHistorical = state.historyEnabled ? selectHistoryFrames(state.historyFrames) : [];
-			const outcome = await capture(state);
-			if (!outcome.ok) {
-				const reason = describeFailure(outcome.failure);
-				// A missing frame is information, not a crash. The model should tell
-				// the player why it is answering blind rather than invent an answer.
-				return {
-					content: [{ type: "text", text: `No frame captured: ${reason}. Answer from what the player told you.` }],
-					details: { error: reason } satisfies GameFrameDetails,
-				};
-			}
-
-			const historical = state.binding === bindingAtStart ? rawHistorical : [];
-
-			state.framesAttached++;
-			const frame = outcome.frame;
-			// A tool result is not a conversation message, so nothing else in the
-			// transcript describes this frame. Without an entry here the ledger
-			// rebuilds from zero on the next process and `/gs frames` forgets it.
-			const content = historical.flatMap((snapshot) => [
-				{
-					type: "text" as const,
-					text: captionFor(snapshot)
-						.replace("[FRAME #", "[HISTORY #")
-						.replace("This is the current game state at the moment you asked.", "This is an earlier game state captured before you asked."),
-				},
-				{ type: "image" as const, data: snapshot.data, mimeType: snapshot.mimeType },
-			]);
-			content.push(
-				{ type: "text", text: captionFor(frame) },
-				{ type: "image", data: frame.data, mimeType: frame.mimeType },
-			);
-			for (const snapshot of historical) {
-				state.framesCaptured++;
-				state.frameLog.push(snapshot.record);
-				if (state.frameLog.length > 50) state.frameLog.shift();
-			}
-			state.framesAttached += historical.length;
-			pi.appendEntry(FRAME_ENTRY, { ...frame.record, reason: "tool" });
-			for (const snapshot of historical) {
-				pi.appendEntry(FRAME_ENTRY, { ...snapshot.record, reason: "history" });
-			}
-			return {
-				content,
-				details: {
-					id: frame.record.id,
-					exe: frame.record.exe,
-					capturedAt: new Date(frame.record.timestamp).toISOString(),
-					elapsedMs: outcome.elapsedMs,
-					bytes: frame.record.bytes,
-					imageTokens: frame.record.imageTokens,
-					reason: "tool",
-				} satisfies GameFrameDetails,
-			};
-		},
+		execute: () => executeGameFrame(pi, state, capture),
 	});
 
-	// --- game_window ---------------------------------------------------------
 	const gameWindow = defineTool({
 		name: "game_window",
 		label: "Game Window",
@@ -169,38 +208,7 @@ export function registerTools(
 		promptSnippet: "game_window: report the bound game window and capture stats",
 		annotations: { readOnlyHint: true, openWorldHint: false },
 		parameters: Type.Object({}),
-
-		async execute() {
-			const b = state.binding;
-			if (!state.available || !b) {
-				return {
-					content: [{ type: "text", text: "No game window is bound. The user runs /gs play to pick one." }],
-					details: { bound: false } satisfies GameWindowDetails,
-				};
-			}
-			const details: GameWindowDetails = {
-				bound: true,
-				exe: b.identity.exe,
-				title: b.title,
-				hwnd: b.hwnd,
-				bounds: b.bounds,
-				displayIndex: b.displayOverride ?? b.display?.index ?? 0,
-				boundAt: b.boundAt,
-				framesCaptured: state.framesCaptured,
-			};
-			return {
-				content: [
-					{
-						type: "text",
-						text:
-							`Bound window: ${b.identity.exe} "${b.title}" ${formatSize(b.bounds)} on display ${details.displayIndex}. ` +
-							`${state.framesCaptured} frame(s) captured in this conversation. ` +
-							`${describeMode(state)}`,
-					},
-				],
-				details,
-			};
-		},
+		execute: async () => executeGameWindow(state),
 	});
 
 	pi.registerTool(gameFrame);

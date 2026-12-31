@@ -4,8 +4,8 @@ import { captureFrame } from "./capture.ts";
 import type { Frame, SidekickState } from "./state.ts";
 
 export const HISTORY_LIMIT = 60;
-export const HISTORY_INTERVAL_MS = 1_000;
-export const HISTORY_RETURN_LIMIT = 3;
+const HISTORY_INTERVAL_MS = 1_000;
+const HISTORY_RETURN_LIMIT = 3;
 
 export function startHistory(state: SidekickState): void {
 	if (!state.binding) return;
@@ -49,6 +49,14 @@ export async function sampleHistory(
 export function selectHistoryFrames(frames: Frame[]): Frame[] {
 	const count = Math.min(HISTORY_RETURN_LIMIT, frames.length);
 	if (count === 0) return [];
-	if (count === 1) return [frames[frames.length - 1]!];
-	return Array.from({ length: count }, (_, i) => frames[Math.floor(i * (frames.length - 1) / (count - 1))]!);
+	if (count === 1) {
+		const latest = frames.at(-1);
+		return latest ? [latest] : [];
+	}
+	const out: Frame[] = [];
+	for (let i = 0; i < count; i++) {
+		const frame = frames[Math.floor((i * (frames.length - 1)) / (count - 1))];
+		if (frame) out.push(frame);
+	}
+	return out;
 }

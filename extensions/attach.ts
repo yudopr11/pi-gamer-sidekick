@@ -45,8 +45,6 @@ import { captionFor } from "./frames.ts";
 import { FRAME_ENTRY, rehydrateLedger } from "./ledger.ts";
 import { formatSize, type Frame, type SidekickState } from "./state.ts";
 
-export { FRAME_ENTRY };
-
 /** The message shape `before_agent_start` returns. */
 export interface FrameMessage {
 	customType: string;
@@ -97,7 +95,7 @@ export function registerAttachment(
 		// conversation holds its frames as custom messages that pi has already
 		// handed to the model, but the counters describing them start at zero.
 		const entries = ctx.sessionManager?.getEntries?.();
-		const frames = rehydrateLedger(state, entries);
+		rehydrateLedger(state, entries);
 		if (!state.binding) {
 			const identity = await restoreBinding(state, entries);
 			if (identity) {
